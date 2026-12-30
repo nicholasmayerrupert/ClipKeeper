@@ -16,8 +16,9 @@ This builds the app with the C# compiler that ships with Windows, installs it to
 
 ## Use
 
-- Alt+F10 saves a clip. A chime means it heard you.
-- Double-click the tray dot for settings: resolution, frame rate, bitrate, clip length, save folder, microphone, and separate volumes for the microphone and PC sound. The dot is green while recording and orange while restarting.
+- Alt+F10 saves a clip. You hear a chime and see "Clip saved" in the corner.
+- Alt+Z opens and closes the overlay (also: double-click the tray dot): resolution, frame rate, bitrate, clip length, save folder, microphone, and separate volumes for the microphone and PC sound. The dot is green while recording and orange while restarting.
+- The overlay and messages are ordinary windows on top of the game. They don't appear in recordings.
 - Volume changes apply to what is recorded from then on. Video changes restart ffmpeg and skip about a second. A clip that spans a video change is saved as one file per setting.
 - By default the microphone is recorded only while you hold `` ` ``.
 
