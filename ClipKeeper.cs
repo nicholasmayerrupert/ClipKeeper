@@ -71,7 +71,7 @@ static class Log {
 
 static class Cfg {
   public static string Dir = AppDomain.CurrentDomain.BaseDirectory;
-  public static string Clips = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ClipKeeper"), Mic = "ptt", MicDevice = "", Buffer = "";
+  public static string Clips = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ClipKeeper"), Mic = "ptt", MicDevice = "", PcDevice = "", Buffer = "";
   public static int Minutes = 20, Mbps = 40, Fps = 60, Width = 2560, Height = 1440, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, Dot = 1, PcVolume = 100, MicVolume = 100;
   static string F { get { return Path.Combine(Dir, "settings.txt"); } }
   static DateTime seen;
@@ -83,7 +83,7 @@ static class Cfg {
     if (File.Exists(F)) foreach (var l in File.ReadAllLines(F)) {
       int i = l.IndexOf('='); if (i < 1 || l.StartsWith("#")) continue;
       string k = l.Substring(0, i).Trim(), v = l.Substring(i + 1).Trim(); int n;
-      if (k == "clips" && v != "") Clips = v; else if (k == "buffer") Buffer = v; else if (k == "mic" && (v == "ptt" || v == "on" || v == "off")) Mic = v; else if (k == "micdevice") MicDevice = v;
+      if (k == "clips" && v != "") Clips = v; else if (k == "buffer") Buffer = v; else if (k == "mic" && (v == "ptt" || v == "on" || v == "off")) Mic = v; else if (k == "micdevice") MicDevice = v; else if (k == "pcdevice") PcDevice = v;
       else if (int.TryParse(v, out n)) {
         if (k == "minutes") Minutes = In(n, 1, 120); else if (k == "mbps") Mbps = In(n, 2, 200); else if (k == "fps") Fps = n <= 30 ? 30 : 60;
         else if (k == "width") Width = In(n, 320, 7680) & ~1; else if (k == "height") Height = In(n, 240, 4320) & ~1;
@@ -97,9 +97,9 @@ static class Cfg {
   public static void Save() {
     try {
       File.WriteAllText(F, string.Format("# ClipKeeper settings; edits apply within a second or two. mic = ptt, on or off. Volumes are percent.\r\n" +
-        "# Keys are Windows key codes (121 = F10, 192 = `); saving is Alt + savekey. The overlay is Alt + overlaykey (read at start). micdevice is empty for the Windows default.\r\n" +
-        "clips={0}\r\nbuffer={12}\r\nminutes={1}\r\nmbps={2}\r\nfps={3}\r\nwidth={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\n",
-        Clips, Minutes, Mbps, Fps, Width, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, Buffer, OverlayKey, Dot));
+        "# Keys are Windows key codes (121 = F10, 192 = `); saving is Alt + savekey. The overlay is Alt + overlaykey (read at start). micdevice and pcdevice are empty for the Windows default.\r\n" +
+        "clips={0}\r\nbuffer={12}\r\nminutes={1}\r\nmbps={2}\r\nfps={3}\r\nwidth={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\n",
+        Clips, Minutes, Mbps, Fps, Width, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, Buffer, OverlayKey, Dot, PcDevice));
       seen = File.GetLastWriteTimeUtc(F);
     } catch (Exception ex) { Log.Say("settings not saved: " + ex.Message); }
   }
@@ -180,23 +180,23 @@ class Sound {
     Chk(e.GetDefaultAudioEndpoint(flow, 0, out d), "no default device");
     string id; Chk(d.GetId(out id), "GetId"); return id;
   }
-  // The device to record: the chosen mic if it's plugged in, otherwise the Windows default.
+  // The device to record: the chosen one if it's plugged in, otherwise the Windows default.
   string Pick(IMMDeviceEnumerator e, out IMMDevice d) {
-    string want = Cfg.MicDevice; int st;
-    if (mic && want != "") { if (e.GetDevice(want, out d) >= 0 && d != null && d.GetState(out st) >= 0 && st == 1) return want; }
+    string want = mic ? Cfg.MicDevice : Cfg.PcDevice; int st;
+    if (want != "") { if (e.GetDevice(want, out d) >= 0 && d != null && d.GetState(out st) >= 0 && st == 1) return want; }
     return DefaultId(e, mic ? 1 : 0, out d);
   }
-  public static List<KeyValuePair<string, string>> Mics() {
+  public static List<KeyValuePair<string, string>> Devices(bool mics) {
     var o = new List<KeyValuePair<string, string>>();
     try {
-      var e = (IMMDeviceEnumerator)new MMDeviceEnumerator(); IMMDeviceCollection c; uint n; Chk(e.EnumAudioEndpoints(1, 1, out c), "EnumAudioEndpoints"); c.GetCount(out n);
+      var e = (IMMDeviceEnumerator)new MMDeviceEnumerator(); IMMDeviceCollection c; uint n; Chk(e.EnumAudioEndpoints(mics ? 1 : 0, 1, out c), "EnumAudioEndpoints"); c.GetCount(out n);
       for (uint i = 0; i < n; i++) {
         IMMDevice d; string id; IPropertyStore ps; PropVar v; if (c.Item(i, out d) < 0 || d.GetId(out id) < 0) continue;
         var k = new PropKey { Id = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), Pid = 14 }; string nm = id;
         if (d.OpenPropertyStore(0, out ps) >= 0 && ps.GetValue(ref k, out v) >= 0 && v.Vt == 31) { nm = Marshal.PtrToStringUni(v.P); Marshal.FreeCoTaskMem(v.P); }
         o.Add(new KeyValuePair<string, string>(id, nm));
       }
-    } catch (Exception ex) { Log.Say("listing microphones: " + ex.Message); }
+    } catch (Exception ex) { Log.Say("listing sound devices: " + ex.Message); }
     return o;
   }
   void Loop() {
@@ -579,9 +579,9 @@ class SettingsForm : Form {
   static float GetScale() { using (var g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96f; }
   public static int S(int n) { return (int)(n * K); }
   readonly Recorder rec; readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 50 };
-  readonly Label status, videoHint, clipHint, mbpsText, pcText, micText; readonly Slider mbps, pc, mic; readonly Button dev, ptt, save, dir;
+  readonly Label status, videoHint, clipHint, mbpsText, pcText, micText; readonly Slider mbps, pc, mic; readonly Button dev, pcDev, ptt, save, dir;
   Control pttRow; Button waiting; bool armed; int y; long applyAt; float pcLevel, micLevel; int slow;
-  List<KeyValuePair<string, string>> mics;
+  List<KeyValuePair<string, string>> mics, outs;
 
   public static string KeyName(int vk) {
     if (vk == 0xC0) return "`"; if (vk == 2) return "Right click"; if (vk == 4) return "Middle click"; if (vk == 5) return "Mouse 4"; if (vk == 6) return "Mouse 5";
@@ -633,14 +633,9 @@ class SettingsForm : Form {
     Head("Sound");
     pc = Slide("PC sound", 0, 200, 5, Cfg.PcVolume, out pcText, true); pc.Mark = 100; pc.Moved += () => { Cfg.PcVolume = pc.Value; Changed(); };
     mic = Slide("Microphone", 0, 400, 5, Cfg.MicVolume, out micText, true); mic.Mark = 100; mic.Moved += () => { Cfg.MicVolume = mic.Value; Changed(); };
-    Text_("Mic device", 24, y, 120, Dim);
-    dev = Add(Flat(""), 150, y, 356, 30); dev.TextAlign = ContentAlignment.MiddleLeft; dev.AutoEllipsis = true; y += 40; mics = Sound.Mics();
-    dev.Click += (s, e) => {
-      mics = Sound.Mics(); var m = new ContextMenuStrip();
-      m.Items.Add(new ToolStripMenuItem("Windows default", null, (a, b) => { Cfg.MicDevice = ""; Changed(); }) { Checked = Cfg.MicDevice == "" });
-      foreach (var x in mics) { var d = x; m.Items.Add(new ToolStripMenuItem(d.Value, null, (a, b) => { Cfg.MicDevice = d.Key; Changed(); }) { Checked = Cfg.MicDevice == d.Key }); }
-      m.Show(dev, 0, dev.Height);
-    };
+    mics = Sound.Devices(true); outs = Sound.Devices(false);
+    pcDev = Device("Sound device", false, () => Cfg.PcDevice, v => Cfg.PcDevice = v);
+    dev = Device("Mic device", true, () => Cfg.MicDevice, v => Cfg.MicDevice = v);
     string[] modes = { "ptt", "on", "off" };
     Choice("Record mic", new[] { "While held", "Always", "Never" }, () => Array.IndexOf(modes, Cfg.Mic), i => Cfg.Mic = modes[i]);
     pttRow = Text_("Hold key", 24, y, 120, Dim); ptt = Add(Flat(""), 150, y, 175, 30); ptt.Click += (s, e) => Wait(ptt); y += 46;
@@ -652,11 +647,24 @@ class SettingsForm : Form {
   }
   [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int n);
 
+  Button Device(string label, bool isMic, Func<string> now, Action<string> set) {
+    Text_(label, 24, y, 120, Dim); var b = Add(Flat(""), 150, y, 356, 30); b.TextAlign = ContentAlignment.MiddleLeft; b.AutoEllipsis = true; y += 40;
+    b.Click += (s, e) => {
+      var l = Sound.Devices(isMic); if (isMic) mics = l; else outs = l;
+      var m = new ContextMenuStrip(); m.Items.Add(new ToolStripMenuItem("Windows default", null, (p, q) => { set(""); Changed(); }) { Checked = now() == "" });
+      foreach (var x in l) { var d = x; m.Items.Add(new ToolStripMenuItem(d.Value, null, (p, q) => { set(d.Key); Changed(); }) { Checked = now() == d.Key }); }
+      m.Show(b, 0, b.Height);
+    };
+    return b;
+  }
+  static string DeviceName(string id, List<KeyValuePair<string, string>> l) {
+    int i = l.FindIndex(d => d.Key == id); return id == "" ? "Windows default" : i >= 0 ? l[i].Value : "Unplugged, using Windows default";
+  }
   IntPtr before;
   public void Toggle() { if (Visible) Shut(); else Open(); }
   public void Open() {
     if (!Visible) {
-      before = Native.GetForegroundWindow(); mics = Sound.Mics(); mbps.Value = Cfg.Mbps; pc.Value = Cfg.PcVolume; mic.Value = Cfg.MicVolume; repaint(); Show_();
+      before = Native.GetForegroundWindow(); mics = Sound.Devices(true); outs = Sound.Devices(false); mbps.Value = Cfg.Mbps; pc.Value = Cfg.PcVolume; mic.Value = Cfg.MicVolume; repaint(); Show_();
       var b = Screen.PrimaryScreen.WorkingArea; Location = new Point(b.Left + (b.Width - Width) / 2, b.Top + (b.Height - Height) / 2);
     }
     Show(); Activate(); Native.SetForegroundWindow(Handle);
@@ -688,8 +696,7 @@ class SettingsForm : Form {
     clipHint.Text = "A full clip is about " + gb.ToString("0.0") + " GB" + free + ".";
     dir.Text = Cfg.Clips;
     if (waiting != save) save.Text = "Alt + " + KeyName(Cfg.SaveKey); if (waiting != ptt) ptt.Text = KeyName(Cfg.PttKey);
-    var cur = mics.FindIndex(m => m.Key == Cfg.MicDevice);
-    dev.Text = Cfg.MicDevice == "" ? "Windows default" : cur >= 0 ? mics[cur].Value : "Unplugged, using Windows default";
+    dev.Text = DeviceName(Cfg.MicDevice, mics); pcDev.Text = DeviceName(Cfg.PcDevice, outs);
     mic.Enabled = dev.Enabled = Cfg.Mic != "off"; pttRow.Visible = ptt.Visible = Cfg.Mic == "ptt";
   }
   static float Fall(float now, Sound s, int percent) { float p = Math.Min(1, s.Peak * percent / 100f); s.Peak = 0; return Math.Max(p, now * 0.8f); }
