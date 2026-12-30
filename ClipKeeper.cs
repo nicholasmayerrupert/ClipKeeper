@@ -72,7 +72,7 @@ static class Log {
 static class Cfg {
   public static string Dir = AppDomain.CurrentDomain.BaseDirectory;
   public static string Clips = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ClipKeeper"), Mic = "ptt", MicDevice = "", Buffer = "";
-  public static int Minutes = 20, Mbps = 40, Fps = 60, Width = 2560, Height = 1440, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, PcVolume = 100, MicVolume = 100;
+  public static int Minutes = 20, Mbps = 40, Fps = 60, Width = 2560, Height = 1440, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, Dot = 1, PcVolume = 100, MicVolume = 100;
   static string F { get { return Path.Combine(Dir, "settings.txt"); } }
   static DateTime seen;
   public static string Ffmpeg { get { return Path.Combine(Dir, "ffmpeg.exe"); } }
@@ -87,7 +87,7 @@ static class Cfg {
       else if (int.TryParse(v, out n)) {
         if (k == "minutes") Minutes = In(n, 1, 120); else if (k == "mbps") Mbps = In(n, 2, 200); else if (k == "fps") Fps = n <= 30 ? 30 : 60;
         else if (k == "width") Width = In(n, 320, 7680) & ~1; else if (k == "height") Height = In(n, 240, 4320) & ~1;
-        else if (k == "pttkey") PttKey = In(n, 1, 254); else if (k == "savekey") SaveKey = In(n, 1, 254); else if (k == "overlaykey") OverlayKey = In(n, 1, 254);
+        else if (k == "pttkey") PttKey = In(n, 1, 254); else if (k == "savekey") SaveKey = In(n, 1, 254); else if (k == "dot") Dot = n == 0 ? 0 : 1; else if (k == "overlaykey") OverlayKey = In(n, 1, 254);
         else if (k == "pcvolume") PcVolume = In(n, 0, 400); else if (k == "micvolume") MicVolume = In(n, 0, 400); }
     }
     // The rolling buffer stays where it started, so changing the clips folder never loses footage.
@@ -98,8 +98,8 @@ static class Cfg {
     try {
       File.WriteAllText(F, string.Format("# ClipKeeper settings; edits apply within a second or two. mic = ptt, on or off. Volumes are percent.\r\n" +
         "# Keys are Windows key codes (121 = F10, 192 = `); saving is Alt + savekey. The overlay is Alt + overlaykey (read at start). micdevice is empty for the Windows default.\r\n" +
-        "clips={0}\r\nbuffer={12}\r\nminutes={1}\r\nmbps={2}\r\nfps={3}\r\nwidth={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\n",
-        Clips, Minutes, Mbps, Fps, Width, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, Buffer, OverlayKey));
+        "clips={0}\r\nbuffer={12}\r\nminutes={1}\r\nmbps={2}\r\nfps={3}\r\nwidth={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\n",
+        Clips, Minutes, Mbps, Fps, Width, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, Buffer, OverlayKey, Dot));
       seen = File.GetLastWriteTimeUtc(F);
     } catch (Exception ex) { Log.Say("settings not saved: " + ex.Message); }
   }
@@ -405,26 +405,45 @@ static class Saver {
   public static Action<string, bool> Tell = (s, bad) => { };
   public static void Save(double seconds) {
     long now = Clock.Now100(); if (now - Interlocked.Exchange(ref last, now) < 10000000) return;
-    Chime("Windows Notify System Generic.wav"); Tell("Saving clip...", false);
-    new Thread(() => { try { Do(seconds); } catch (Exception ex) { Log.Say("SAVE FAILED: " + ex); Chime("Windows Critical Stop.wav"); Tell("Clip save failed: " + ex.Message, true); } }).Start();
+    Chime("Windows Notify System Generic.wav"); Work(() => Do(seconds));
   }
   static void Chime(string f) { try { new System.Media.SoundPlayer(Path.Combine(Environment.GetEnvironmentVariable("WINDIR"), "Media", f)).Play(); } catch { } }
   static FileInfo[] Pieces() { return new DirectoryInfo(Cfg.Buffer).GetFiles("r*.ts").OrderBy(f => f.Name, StringComparer.Ordinal).ToArray(); }
+
+  public static int Percent = -1, Waiting;      // for the display: progress of the current save, and how many follow
+  static long doneBytes, allBytes;
 
   static void Join(string hold, List<string> names, string dst) {
     var list = new StringBuilder("ffconcat version 1.0\n"); int runs = 0;
     foreach (var g in names.GroupBy(n => n.Split('_')[0])) { runs++; list.Append("file 'concat:" + string.Join("|", g.ToArray()) + "'\n"); }
     File.WriteAllText(Path.Combine(hold, "list.txt"), list.ToString());
-    var sw = Stopwatch.StartNew(); string err;
-    var psi = new ProcessStartInfo(Cfg.Ffmpeg, "-hide_banner -nostdin -loglevel error -y -protocol_whitelist file,concat -safe 0 -f concat -i list.txt -map 0:v -map 0:a -c copy -bsf:a aac_adtstoasc -f mp4 \"" + dst + ".part\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, WorkingDirectory = hold };
+    var sw = Stopwatch.StartNew(); var err = new StringBuilder(); long want = names.Sum(n => new FileInfo(Path.Combine(hold, n)).Length), written = 0; bool stop = false;
+    var psi = new ProcessStartInfo(Cfg.Ffmpeg, "-hide_banner -nostdin -loglevel error -progress pipe:1 -stats_period 0.5 -y -protocol_whitelist file,concat -safe 0 -f concat -i list.txt -map 0:v -map 0:a -c copy -bsf:a aac_adtstoasc -f mp4 \"" + dst + ".part\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = hold };
+    // A hard disk crawls when it alternates between small reads and writes. Reading the pieces
+    // ahead in large runs (into Windows' file cache) lets it do one thing at a time.
+    var ahead = new Thread(() => {
+      try {
+        var b = new byte[4 << 20]; long read = 0;
+        foreach (var n in names) using (var f = new FileStream(Path.Combine(hold, n), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan)) {
+          int k; while (!stop && (k = f.Read(b, 0, b.Length)) > 0) read += k;
+          if (read - Interlocked.Read(ref written) > 512L << 20) while (!stop && read - Interlocked.Read(ref written) > 128L << 20) Thread.Sleep(20);
+          if (stop) return;
+        }
+      } catch { }
+    }) { IsBackground = true };
     using (var p = Process.Start(psi)) {
       Native.Tie(p); try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
-      err = p.StandardError.ReadToEnd(); p.WaitForExit();
-      long want = names.Sum(n => new FileInfo(Path.Combine(hold, n)).Length), got = File.Exists(dst + ".part") ? new FileInfo(dst + ".part").Length : 0;
+      p.ErrorDataReceived += (s, e) => { if (e.Data != null && err.Length < 2000) err.Append(e.Data + "\n"); }; p.BeginErrorReadLine(); ahead.Start();
+      string l; long v; while ((l = p.StandardOutput.ReadLine()) != null) if (l.StartsWith("total_size=") && long.TryParse(l.Substring(11), out v)) {
+        Interlocked.Exchange(ref written, v); Percent = (int)Math.Min(99, (doneBytes + v) * 100 / Math.Max(1, allBytes));
+      }
+      p.WaitForExit(); stop = true; ahead.Join(2000);
+      long got = File.Exists(dst + ".part") ? new FileInfo(dst + ".part").Length : 0;
       if (p.ExitCode != 0 || got < want * 0.8) throw new Exception("joining failed (" + p.ExitCode + "), the raw pieces are kept in " + hold + " " + err);
     }
-    File.Move(dst + ".part", dst);
-    Log.Say("saved " + dst + " (" + new FileInfo(dst).Length / 1000000 + " MB, " + names.Count + " pieces, " + runs + " run(s), joined in " + sw.ElapsedMilliseconds + " ms)" + (err.Trim() != "" ? " notes: " + err.Trim().Split('\n')[0] : ""));
+    if (File.Exists(dst)) File.Delete(dst);      // left by an interrupted save of this same clip
+    File.Move(dst + ".part", dst); doneBytes += want;
+    Log.Say("saved " + dst + " (" + new FileInfo(dst).Length / 1000000 + " MB, " + names.Count + " pieces, " + runs + " run(s), joined in " + sw.ElapsedMilliseconds + " ms)" + (err.Length > 0 ? " notes: " + err.ToString().Split('\n')[0] : ""));
   }
 
   static void Do(double seconds) {
@@ -435,22 +454,48 @@ static class Saver {
     if (all.Length > 0 && all[all.Length - 1].CreationTimeUtc > at.AddSeconds(0.6)) all = all.Take(all.Length - 1).ToArray();
     var pick = all.Where(f => { f.Refresh(); return f.LastWriteTimeUtc > at.AddSeconds(-seconds); }).ToArray();
     if (pick.Length == 0) throw new Exception("nothing recorded yet");
-    string hold = Path.Combine(Cfg.Buffer, "save-" + local.ToString("yyyyMMdd-HHmmss"));
-    Directory.CreateDirectory(hold);
+    string hold = Path.Combine(Cfg.Buffer, "save-" + local.ToString("yyyyMMdd-HHmmss")), making = Path.Combine(Cfg.Buffer, "new-" + local.ToString("yyyyMMdd-HHmmss"));
+    Directory.CreateDirectory(making);
     // Hard links keep the pieces safe from the sweeper without copying anything.
-    var kept = new List<string>();
-    foreach (var f in pick) { string to = Path.Combine(hold, f.Name); if (!Native.CreateHardLink(to, f.FullName, IntPtr.Zero)) f.CopyTo(to); if (new FileInfo(to).Length > 0) kept.Add(f.Name); }
-    // Usually one file. If the video settings changed inside this clip, one file per setting.
-    var parts = new List<List<string>>(); string prev = null;
-    foreach (var n in kept) { string run = n.Split('_')[0], fm = run.Substring(run.IndexOf('-') + 1); if (run.IndexOf('-') < 0) fm = ""; if (parts.Count == 0 || fm != prev) parts.Add(new List<string>()); parts[parts.Count - 1].Add(n); prev = fm; }
-    Directory.CreateDirectory(Cfg.Clips);
-    string stem = Path.Combine(Cfg.Clips, "Clip " + local.ToString("yyyy-MM-dd HH.mm.ss"));
+    foreach (var f in pick) { string to = Path.Combine(making, f.Name); if (!Native.CreateHardLink(to, f.FullName, IntPtr.Zero)) f.CopyTo(to); }
+    Directory.Move(making, hold);
+    Finish(hold);
+  }
+
+  // Turns a folder of kept pieces into a clip. The folder is only deleted once everything is
+  // saved, so a save cut short by a crash or shutdown is redone at the next start.
+  static void Finish(string hold) {
     lock (joining) {
-      for (int i = 0; i < parts.Count; i++) Join(hold, parts[i], stem + (parts.Count > 1 ? " part " + (i + 1) : "") + ".mp4");
-      Directory.Delete(hold, true);
+      var kept = new DirectoryInfo(hold).GetFiles("r*.ts").Where(f => f.Length > 0).OrderBy(f => f.Name, StringComparer.Ordinal).ToList();
+      if (kept.Count == 0) { Directory.Delete(hold, true); throw new Exception("no footage to save"); }
+      doneBytes = 0; allBytes = kept.Sum(f => f.Length); Percent = 0;
+      try {
+        // Usually one file. If the video settings changed inside this clip, one file per setting.
+        var parts = new List<List<string>>(); string prev = null;
+        foreach (var f in kept) { string run = f.Name.Split('_')[0], fm = run.Substring(run.IndexOf('-') + 1); if (parts.Count == 0 || fm != prev) parts.Add(new List<string>()); parts[parts.Count - 1].Add(f.Name); prev = fm; }
+        DateTime when = DateTime.ParseExact(Path.GetFileName(hold).Substring(5), "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        Directory.CreateDirectory(Cfg.Clips); string stem = Path.Combine(Cfg.Clips, "Clip " + when.ToString("yyyy-MM-dd HH.mm.ss"));
+        for (int i = 0; i < parts.Count; i++) Join(hold, parts[i], stem + (parts.Count > 1 ? " part " + (i + 1) : "") + ".mp4");
+        Directory.Delete(hold, true);
+      } finally { Percent = -1; }
     }
     long free = new DriveInfo(Path.GetPathRoot(Cfg.Clips)).AvailableFreeSpace / 1000000000;
-    Tell("Clip saved" + (free < 25 ? ". Only " + free + " GB left on this drive." : ""), free < 25);
+    Chime("Windows Proximity Notification.wav");
+    Tell("Clip saved (" + (allBytes / 1e9).ToString("0.0") + " GB)" + (free < 25 ? ". Only " + free + " GB left on this drive." : ""), free < 25);
+  }
+
+  static void Work(Action a) {
+    Interlocked.Increment(ref Waiting);
+    new Thread(() => {
+      try { a(); } catch (Exception ex) { Log.Say("SAVE FAILED: " + ex); Chime("Windows Critical Stop.wav"); Tell("Clip save failed: " + ex.Message.Split('(')[0], true); }
+      finally { Interlocked.Decrement(ref Waiting); }
+    }).Start();
+  }
+  public static void Resume() {
+    try {
+      if (!Directory.Exists(Cfg.Buffer)) return;
+      foreach (var d in Directory.GetDirectories(Cfg.Buffer, "save-*").OrderBy(x => x, StringComparer.Ordinal)) { string h = d; Log.Say("finishing an interrupted save: " + h); Work(() => Finish(h)); }
+    } catch (Exception ex) { Log.Say("resume: " + ex.Message); }
   }
 }
 
@@ -478,21 +523,33 @@ class Heartbeat : Form {
   }
 }
 
-// A short message in the top right corner. Clicks pass through it and it never takes focus.
-class Toast : Form {
-  string text = ""; bool bad; readonly System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-  public Toast() { FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; BackColor = SettingsForm.Bg; Font = new Font("Segoe UI", 11f); DoubleBuffered = true; t.Tick += (s, e) => { t.Stop(); Hide(); }; }
+// The on-screen status in the top right corner: a small dot (green = recording) that opens into
+// a message or save progress. Clicks pass through it and it never takes focus.
+class Pill : Form {
+  string text = "", shown; bool bad; Color dot; int percent = -1; long until;
+  public Pill() { FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; BackColor = SettingsForm.Bg; Font = new Font("Segoe UI", 11f); DoubleBuffered = true; }
   protected override bool ShowWithoutActivation { get { return true; } }
   protected override CreateParams CreateParams { get { var c = base.CreateParams; c.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x8 | 0x8000000; return c; } }
-  public void Say(string s, bool isBad) {
-    text = s; bad = isBad; int w = TextRenderer.MeasureText(s, Font).Width + SettingsForm.S(44), h = SettingsForm.S(44); var b = Screen.PrimaryScreen.Bounds;
-    if (!Visible) { Show(); Native.SetLayeredWindowAttributes(Handle, 0, 235, 2); Native.HideFromCapture(Handle); }
-    Native.SetWindowPos(Handle, new IntPtr(-1), b.Right - w - SettingsForm.S(20), b.Top + SettingsForm.S(20), w, h, 0x10);
-    Invalidate(); t.Stop(); t.Interval = isBad ? 6000 : 2500; t.Start();
+  public void Say(string s, bool isBad) { text = s; bad = isBad; until = Clock.Now100() + (isBad ? 80000000 : 50000000); }
+  public void Status(bool recording, bool paused, bool down) {
+    long now = Clock.Now100(); string t = ""; int pc = -1; var c = paused ? Color.Gray : recording ? Color.FromArgb(70, 200, 120) : Color.Orange;
+    if (now < until) { t = text; if (bad) c = Color.Orange; }
+    else if (Saver.Waiting > 0) { pc = Math.Max(0, Saver.Percent); t = "Saving clip " + pc + "%" + (Saver.Waiting > 1 ? " (" + (Saver.Waiting - 1) + " more after this)" : ""); }
+    else if (down) t = "Not recording, trying again";
+    else if (Cfg.Dot == 0) { if (Visible) Hide(); shown = null; return; }
+    string key = t + pc + c; if (key == shown && Visible) return;
+    shown = key; dot = c; percent = pc; Draw_ = t;
+    int w = t == "" ? SettingsForm.S(16) : TextRenderer.MeasureText(t, Font).Width + SettingsForm.S(48), h = SettingsForm.S(t == "" ? 16 : 42); var b = Screen.PrimaryScreen.Bounds;
+    if (!Visible) { Show(); Native.SetLayeredWindowAttributes(Handle, 0, 225, 2); Native.HideFromCapture(Handle); }
+    Native.SetWindowPos(Handle, new IntPtr(-1), b.Right - w - SettingsForm.S(12), b.Top + SettingsForm.S(24), w, h, 0x10);
+    Invalidate();
   }
+  string Draw_ = "";
   protected override void OnPaint(PaintEventArgs e) {
-    using (var b = new SolidBrush(bad ? Color.FromArgb(240, 150, 60) : Color.FromArgb(70, 200, 120))) e.Graphics.FillRectangle(b, 0, 0, SettingsForm.S(5), Height);
-    TextRenderer.DrawText(e.Graphics, text, Font, new Rectangle(SettingsForm.S(20), 0, Width, Height), Color.White, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+    var g = e.Graphics; g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias; int d = SettingsForm.S(8);
+    using (var b = new SolidBrush(dot)) g.FillEllipse(b, Draw_ == "" ? (Width - d) / 2 : SettingsForm.S(16), (Height - d) / 2, d, d);
+    if (Draw_ != "") TextRenderer.DrawText(g, Draw_, Font, new Rectangle(SettingsForm.S(32), 0, Width, Height), Color.White, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+    if (percent >= 0) using (var b = new SolidBrush(SettingsForm.Accent)) g.FillRectangle(b, 0, Height - SettingsForm.S(4), Width * percent / 100, SettingsForm.S(4));
   }
 }
 
@@ -579,6 +636,8 @@ class SettingsForm : Form {
     dir.Click += (s, e) => PickFolder(); var open = Add(Flat("Open"), 416, y, 90, 30); open.Click += (s, e) => { Directory.CreateDirectory(Cfg.Clips); Process.Start("explorer.exe", "\"" + Cfg.Clips + "\""); }; y += 34;
     clipHint = Text_("", 150, y, 356, Dim, 8.5f); y += 30;
 
+    Choice("On screen", new[] { "Dot and messages", "Messages only" }, () => 1 - Cfg.Dot, i => Cfg.Dot = 1 - i);
+
     Head("Sound");
     pc = Slide("PC sound", 0, 200, 5, Cfg.PcVolume, out pcText, true); pc.Mark = 100; pc.Moved += () => { Cfg.PcVolume = pc.Value; Changed(); };
     mic = Slide("Microphone", 0, 400, 5, Cfg.MicVolume, out micText, true); mic.Mark = 100; mic.Moved += () => { Cfg.MicVolume = mic.Value; Changed(); };
@@ -652,7 +711,7 @@ class SettingsForm : Form {
     if (!Visible || rec == null) return;
     pcLevel = Fall(pcLevel, rec.speakers, Cfg.PcVolume); pc.Level = pcLevel; pc.Invalidate();
     micLevel = Cfg.Mic == "off" ? 0 : Fall(micLevel, rec.mic, Cfg.MicVolume); mic.Level = micLevel; mic.Invalidate();
-    if (++slow % 10 == 0) status.Text = rec.Paused ? "Paused" : rec.Recording ? "\u25CF Recording" : "Restarting...";
+    if (++slow % 10 == 0) status.Text = Saver.Waiting > 0 ? "Saving clip " + Math.Max(0, Saver.Percent) + "%" : rec.Paused ? "Paused" : rec.Recording ? "\u25CF Recording" : "Restarting...";
     status.ForeColor = rec.Recording ? Color.FromArgb(70, 200, 120) : Dim;
     if (applyAt == 0 && Cfg.Format != applied) { applied = Cfg.Format; mbps.Value = Cfg.Mbps; repaint(); Show_(); }   // settings.txt was edited
   }
@@ -666,7 +725,7 @@ static class Program {
     if (a.Length == 2 && a[0] == "--shot") {   // draws the settings window into a picture, for testing
       Native.SetProcessDPIAware(); Cfg.Load(); var f = new SettingsForm(null) { StartPosition = FormStartPosition.Manual, Location = new Point(-9000, -9000) }; f.Show(); Application.DoEvents();
       using (var b = new Bitmap(f.Width, f.Height)) { f.DrawToBitmap(b, new Rectangle(0, 0, f.Width, f.Height)); b.Save(a[1]); }
-      var o = new Toast(); o.Say("Clip saved", false); o.Location = new Point(-9000, -9000); using (var b = new Bitmap(o.Width, o.Height)) { o.DrawToBitmap(b, new Rectangle(0, 0, o.Width, o.Height)); b.Save(a[1] + ".toast.png"); } return;
+      Cfg.Dot = 1; Saver.Percent = 42; var o = new Pill(); foreach (int n in new[] { 0, 2 }) { Saver.Waiting = n; o.Status(true, false, false); using (var b = new Bitmap(o.Width, o.Height)) { o.DrawToBitmap(b, new Rectangle(0, 0, o.Width, o.Height)); b.Save(a[1] + ".pill" + n + ".png"); } } return;
     }
     bool first; var mutex = new Mutex(true, @"Local\ClipKeeper", out first); if (!first) { File.WriteAllText(Path.Combine(Cfg.Dir, "open.now"), ""); return; }   // already running: show its settings
     Native.SetProcessDPIAware();
@@ -692,7 +751,7 @@ static class Program {
 
     Icon green = Dot(Color.LimeGreen), yellow = Dot(Color.Orange), grey = Dot(Color.Gray);
     var menu = new ContextMenuStrip(); var tray = new NotifyIcon { Icon = yellow, Text = "ClipKeeper", Visible = true, ContextMenuStrip = menu };
-    var win = new SettingsForm(rec); var toast = new Toast(); Action open = win.Open;
+    var win = new SettingsForm(rec); var pill = new Pill(); Action open = win.Open;
     menu.Items.Add("Settings (Alt+" + SettingsForm.KeyName(Cfg.OverlayKey) + ")", null, (s, e) => open()); tray.DoubleClick += (s, e) => open();
     var saveItem = menu.Items.Add("", null, (s, e) => Saver.Save(Cfg.Minutes * 60));
     menu.Opening += (s, e) => saveItem.Text = "Save the last " + Cfg.Minutes + " min (Alt+" + SettingsForm.KeyName(Cfg.SaveKey) + ")";
@@ -701,16 +760,15 @@ static class Program {
     var pause = new ToolStripMenuItem("Pause recording"); pause.Click += (s, e) => { rec.Paused = !rec.Paused; pause.Checked = rec.Paused; }; menu.Items.Add(pause);
     menu.Items.Add("Open log", null, (s, e) => Process.Start("notepad.exe", "\"" + Log.File + "\""));
     var ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
-    Saver.Tell = (s, bad) => ui.Post(_ => toast.Say(s, bad), null);
-    string openAsk = Path.Combine(Cfg.Dir, "open.now"); var hb = new Heartbeat { Hotkey = win.Toggle }; hb.Listen(Cfg.OverlayKey); var t = new System.Windows.Forms.Timer { Interval = 250 }; bool warned = false;
+    Saver.Tell = (s, bad) => ui.Post(_ => pill.Say(s, bad), null);
+    string openAsk = Path.Combine(Cfg.Dir, "open.now"); var hb = new Heartbeat { Hotkey = win.Toggle }; hb.Listen(Cfg.OverlayKey); var t = new System.Windows.Forms.Timer { Interval = 250 };
     t.Tick += (s, e) => {
       if (File.Exists(openAsk)) { try { File.Delete(openAsk); } catch { } open(); }
       hb.Beat(!rec.Paused && (rec.Stalled || !Screen_.Fullscreen()));
       var ic = rec.Paused ? grey : rec.Recording ? green : yellow;
       if (tray.Icon != ic) { tray.Icon = ic; tray.Text = "ClipKeeper: " + (rec.Paused ? "paused" : rec.Recording ? "recording, Alt+" + SettingsForm.KeyName(Cfg.SaveKey) + " saves" : "restarting"); }
-      if (rec.Recording || rec.Paused) warned = false;
-      else if (!warned && Clock.Now100() - rec.DownSince > 300000000) { warned = true; toast.Say("Not recording right now. Still trying.", true); }
+      pill.Status(rec.Recording, rec.Paused, !rec.Recording && !rec.Paused && Clock.Now100() - rec.DownSince > 80000000);
     };
-    t.Start(); Application.Run(); GC.KeepAlive(mutex);
+    Saver.Resume(); t.Start(); Application.Run(); GC.KeepAlive(mutex);
   }
 }
