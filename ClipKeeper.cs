@@ -315,7 +315,9 @@ class Recorder {
       "-g " + fps * 2 + " -forced-idr 1 -force_key_frames expr:gte(t,n_forced*2) " +
       // The encoder converts with the BT.601 matrix, so label it that way or colours shift.
       "-bsf:v h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=6:video_full_range_flag=0 " +
-      "-c:a aac -b:a 192k -max_interleave_delta 2000000 -f segment -segment_time 2 -segment_format mpegts \"" + Path.Combine(Cfg.Buffer, "r" + run + "-" + format + "_%06d.ts") + "\"";
+      // fifo writes from its own thread with a few minutes of room in memory, so a disk kept
+      // busy by saving a clip can't stall the recording.
+      "-c:a aac -b:a 192k -max_interleave_delta 2000000 -f fifo -queue_size 20000 -fifo_format segment -format_opts segment_time=2:segment_format=mpegts \"" + Path.Combine(Cfg.Buffer, "r" + run + "-" + format + "_%06d.ts") + "\"";
     var tail = new Queue<string>();
     using (var p = new Process()) {
       p.StartInfo = new ProcessStartInfo(Cfg.Ffmpeg, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Cfg.Buffer };
@@ -417,27 +419,15 @@ static class Saver {
     var list = new StringBuilder("ffconcat version 1.0\n"); int runs = 0;
     foreach (var g in names.GroupBy(n => n.Split('_')[0])) { runs++; list.Append("file 'concat:" + string.Join("|", g.ToArray()) + "'\n"); }
     File.WriteAllText(Path.Combine(hold, "list.txt"), list.ToString());
-    var sw = Stopwatch.StartNew(); var err = new StringBuilder(); long want = names.Sum(n => new FileInfo(Path.Combine(hold, n)).Length), written = 0; bool stop = false;
+    var sw = Stopwatch.StartNew(); var err = new StringBuilder(); long want = names.Sum(n => new FileInfo(Path.Combine(hold, n)).Length);
     var psi = new ProcessStartInfo(Cfg.Ffmpeg, "-hide_banner -nostdin -loglevel error -progress pipe:1 -stats_period 0.5 -y -protocol_whitelist file,concat -safe 0 -f concat -i list.txt -map 0:v -map 0:a -c copy -bsf:a aac_adtstoasc -f mp4 \"" + dst + ".part\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = hold };
-    // A hard disk crawls when it alternates between small reads and writes. Reading the pieces
-    // ahead in large runs (into Windows' file cache) lets it do one thing at a time.
-    var ahead = new Thread(() => {
-      try {
-        var b = new byte[4 << 20]; long read = 0;
-        foreach (var n in names) using (var f = new FileStream(Path.Combine(hold, n), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan)) {
-          int k; while (!stop && (k = f.Read(b, 0, b.Length)) > 0) read += k;
-          if (read - Interlocked.Read(ref written) > 512L << 20) while (!stop && read - Interlocked.Read(ref written) > 128L << 20) Thread.Sleep(20);
-          if (stop) return;
-        }
-      } catch { }
-    }) { IsBackground = true };
     using (var p = Process.Start(psi)) {
       Native.Tie(p); try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
-      p.ErrorDataReceived += (s, e) => { if (e.Data != null && err.Length < 2000) err.Append(e.Data + "\n"); }; p.BeginErrorReadLine(); ahead.Start();
+      p.ErrorDataReceived += (s, e) => { if (e.Data != null && err.Length < 2000) err.Append(e.Data + "\n"); }; p.BeginErrorReadLine();
       string l; long v; while ((l = p.StandardOutput.ReadLine()) != null) if (l.StartsWith("total_size=") && long.TryParse(l.Substring(11), out v)) {
-        Interlocked.Exchange(ref written, v); Percent = (int)Math.Min(99, (doneBytes + v) * 100 / Math.Max(1, allBytes));
+        Percent = (int)Math.Min(99, (doneBytes + v) * 100 / Math.Max(1, allBytes));
       }
-      p.WaitForExit(); stop = true; ahead.Join(2000);
+      p.WaitForExit();
       long got = File.Exists(dst + ".part") ? new FileInfo(dst + ".part").Length : 0;
       if (p.ExitCode != 0 || got < want * 0.8) throw new Exception("joining failed (" + p.ExitCode + "), the raw pieces are kept in " + hold + " " + err);
     }
@@ -506,6 +496,7 @@ class Heartbeat : Form {
   public Heartbeat() { FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; BackColor = Color.Black; }
   protected override bool ShowWithoutActivation { get { return true; } }
   protected override CreateParams CreateParams { get { var c = base.CreateParams; c.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x8 | 0x8000000; c.Style = unchecked((int)0x80000000); return c; } }
+  protected override void OnFormClosing(FormClosingEventArgs e) { e.Cancel = e.CloseReason == CloseReason.UserClosing; }   // only Windows shutting down may close it
   public Action Hotkey = () => { };
   // RegisterHotKey (not key polling) so Windows lets the overlay take focus from a fullscreen game.
   public void Listen(int vk) {
@@ -530,6 +521,7 @@ class Pill : Form {
   public Pill() { FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; BackColor = SettingsForm.Bg; Font = new Font("Segoe UI", 11f); DoubleBuffered = true; }
   protected override bool ShowWithoutActivation { get { return true; } }
   protected override CreateParams CreateParams { get { var c = base.CreateParams; c.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x8 | 0x8000000; return c; } }
+  protected override void OnFormClosing(FormClosingEventArgs e) { e.Cancel = e.CloseReason == CloseReason.UserClosing; }   // only Windows shutting down may close it
   public void Say(string s, bool isBad) { text = s; bad = isBad; until = Clock.Now100() + (isBad ? 80000000 : 50000000); }
   public void Status(bool recording, bool paused, bool down) {
     long now = Clock.Now100(); string t = ""; int pc = -1; var c = paused ? Color.Gray : recording ? Color.FromArgb(70, 200, 120) : Color.Orange;
