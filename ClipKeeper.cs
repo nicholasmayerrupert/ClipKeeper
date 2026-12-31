@@ -73,39 +73,70 @@ static class Log {
 
 static class Cfg {
   public static string Dir = AppDomain.CurrentDomain.BaseDirectory;
-  public static string Clips = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ClipKeeper"), Mic = "ptt", MicDevice = "", PcDevice = "", Buffer = "";
+  public static string Clips = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ClipKeeper"), Mic = "ptt", MicDevice = "", PcDevice = "", Encoder = "h264", BufferDir = "";
   public static int Minutes = 20, Mbps = 40, Fps = 60, Width = 2560, Height = 1440, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, Dot = 1, PcVolume = 100, MicVolume = 100;
   static string F { get { return Path.Combine(Dir, "settings.txt"); } }
   static DateTime seen;
-  public static string Ffmpeg { get { return Path.Combine(Dir, "ffmpeg.exe"); } }
+  static string ffmpeg;
+  public static string Ffmpeg { get { return ffmpeg ?? (ffmpeg = FindFfmpeg()); } }
+  static string FindFfmpeg() {   // next to the app, or installed for everyone (winget puts it on PATH)
+    foreach (var d in new[] { Dir }.Concat((Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))) try { string f = Path.Combine(d.Trim(' ', '"'), "ffmpeg.exe"); if (Path.IsPathRooted(f) && File.Exists(f)) return f; } catch { }
+    return null;
+  }
+  // Where new pieces go: a folder of its own if one was chosen, otherwise inside the clips folder.
+  public static string Buffer { get { return BufferDir != "" ? BufferDir : Path.Combine(Clips, "buffer"); } }
+  // Every folder that may still hold pieces. After a move the old one stays listed until its
+  // pieces are too old to be in a clip, so a save right after moving is still complete.
+  static string[] buffers = new string[0]; static readonly object bl = new object();
+  public static string[] Buffers { get { return buffers; } }
+  static bool Same(string a, string b) { return string.Equals(a.TrimEnd('\\'), b.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase); }
+  public static void UseBuffer(string d) { lock (bl) { if (buffers.Any(b => Same(b, d))) return; buffers = buffers.Concat(new[] { d }).ToArray(); } Save(); }
+  public static void DropBuffer(string d) { lock (bl) buffers = buffers.Where(b => !Same(b, d)).ToArray(); Save(); }
   // Pieces can only be joined with others recorded in the same format, so it goes in their names.
-  public static string Format { get { return Width + "x" + Height + "x" + Fps + "x" + Mbps; } }
+  public static string Format { get { return Width + "x" + Height + "x" + Fps + "x" + Mbps + (Encoder == "h264" ? "" : "x" + Encoder); } }
+  public static string Setup { get { return Format + " in " + Buffer; } }   // a change here restarts ffmpeg
   static int In(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
   public static void Load() {
     if (File.Exists(F)) foreach (var l in File.ReadAllLines(F)) {
       int i = l.IndexOf('='); if (i < 1 || l.StartsWith("#")) continue;
       string k = l.Substring(0, i).Trim(), v = l.Substring(i + 1).Trim(); int n;
-      if (k == "clips" && v != "") Clips = v; else if (k == "buffer") Buffer = v; else if (k == "mic" && (v == "ptt" || v == "on" || v == "off")) Mic = v; else if (k == "micdevice") MicDevice = v; else if (k == "pcdevice") PcDevice = v;
+      if (k == "clips" && v != "") Clips = v; else if (k == "buffer") BufferDir = v; else if (k == "encoder" && (v == "h264" || v == "hevc" || v == "av1" || v == "x264")) Encoder = v;
+      else if (k == "usedbuffers") { lock (bl) if (buffers.Length == 0) buffers = v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries); }
+      else if (k == "mic" && (v == "ptt" || v == "on" || v == "off")) Mic = v; else if (k == "micdevice") MicDevice = v; else if (k == "pcdevice") PcDevice = v;
       else if (int.TryParse(v, out n)) {
         if (k == "minutes") Minutes = In(n, 1, 120); else if (k == "mbps") Mbps = In(n, 2, 200); else if (k == "fps") Fps = n <= 30 ? 30 : 60;
         else if (k == "width") Width = In(n, 320, 7680) & ~1; else if (k == "height") Height = In(n, 240, 4320) & ~1;
-        else if (k == "pttkey") PttKey = In(n, 1, 254); else if (k == "savekey") SaveKey = In(n, 1, 254); else if (k == "dot") Dot = n == 0 ? 0 : 1; else if (k == "overlaykey") OverlayKey = In(n, 1, 254);
+        else if (k == "pttkey") PttKey = In(n, 1, 254); else if (k == "savekey") SaveKey = In(n, 1, 254); else if (k == "dot") Dot = In(n, 0, 2); else if (k == "overlaykey") OverlayKey = In(n, 1, 254);
         else if (k == "pcvolume") PcVolume = In(n, 0, 400); else if (k == "micvolume") MicVolume = In(n, 0, 400); }
     }
-    // The rolling buffer stays where it started, so changing the clips folder never loses footage.
-    if (Buffer == "") Buffer = Path.Combine(Clips, "buffer");
+    if (BufferDir != "" && (!Path.IsPathRooted(BufferDir) || Same(BufferDir, Path.Combine(Clips, "buffer")))) BufferDir = "";
     Save();
   }
   public static void Save() {
-    try {
-      File.WriteAllText(F, string.Format("# ClipKeeper settings; edits apply within a second or two. mic = ptt, on or off. Volumes are percent.\r\n" +
+    lock (bl) try {
+      File.WriteAllText(F, string.Format("# ClipKeeper settings; edits apply within a second or two. mic = ptt, on or off. encoder = h264, hevc, av1 (all NVIDIA) or x264 (software). dot = 1 (dot and messages), 0 (messages only) or 2 (nothing on screen). Volumes are percent.\r\n" +
+        "# buffer is empty to keep it inside the clips folder. usedbuffers is kept by the app.\r\n" +
         "# Keys are Windows key codes (121 = F10, 192 = `); saving is Alt + savekey. The overlay is Alt + overlaykey (read at start). micdevice and pcdevice are empty for the Windows default.\r\n" +
-        "clips={0}\r\nbuffer={12}\r\nminutes={1}\r\nmbps={2}\r\nfps={3}\r\nwidth={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\n",
-        Clips, Minutes, Mbps, Fps, Width, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, Buffer, OverlayKey, Dot, PcDevice));
+        "clips={0}\r\nbuffer={12}\r\nminutes={1}\r\nmbps={2}\r\nfps={3}\r\nwidth={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\nencoder={16}\r\nusedbuffers={17}\r\n",
+        Clips, Minutes, Mbps, Fps, Width, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, BufferDir, OverlayKey, Dot, PcDevice, Encoder, string.Join("|", buffers)));
       seen = File.GetLastWriteTimeUtc(F);
     } catch (Exception ex) { Log.Say("settings not saved: " + ex.Message); }
   }
   public static bool EditedOutside() { return File.Exists(F) && File.GetLastWriteTimeUtc(F) != seen; }
+}
+
+// Which encoders this PC has, found by trying each one on a few black frames.
+static class Encoders {
+  static readonly HashSet<string> missing = new HashSet<string>();
+  public static bool Has(string e) { lock (missing) return !missing.Contains(e); }     // assumed yes until tried
+  public static void Try() {
+    foreach (var e in new[] { "h264", "hevc", "av1" }) try {
+      using (var p = Process.Start(new ProcessStartInfo(Cfg.Ffmpeg, "-nostdin -loglevel quiet -f lavfi -i color=black:s=640x360:r=30 -frames:v 3 -c:v " + e + "_nvenc -f null -") { UseShellExecute = false, CreateNoWindow = true })) {
+        Native.Tie(p); if (!p.WaitForExit(15000)) { p.Kill(); continue; }
+        if (p.ExitCode != 0) { lock (missing) missing.Add(e); Log.Say("this PC can't encode " + e + " with NVIDIA"); }
+      }
+    } catch (Exception ex) { Log.Say("trying encoders: " + ex.Message); }
+  }
 }
 
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator { }
@@ -288,7 +319,7 @@ class Recorder {
       try { why = Run(quick >= 3 && quick % 2 == 1); } catch (Exception ex) { why = ex.Message; }
       Recording = false; DownSince = Clock.Now100();
       if (Paused) { Log.Say("paused"); continue; }
-      if (why.StartsWith("settings changed")) { quick = 0; Log.Say("settings changed to " + Cfg.Format + "; restarting"); continue; }
+      if (why.StartsWith("settings changed")) { quick = 0; Log.Say("settings changed to " + Cfg.Setup + "; restarting"); continue; }
       quick = sw.Elapsed.TotalSeconds < 20 ? quick + 1 : 0;
       if (quick < 10 || quick % 20 == 0) Log.Say("recording stopped: " + why + "; restarting" + (quick > 1 ? " (quick failure " + quick + ")" : ""));
       Thread.Sleep(quick == 0 ? 100 : Math.Min(quick, 10) * 500);
@@ -298,9 +329,9 @@ class Recorder {
   static IntPtr Monitor() { return Native.MonitorFromPoint(new Native.POINT(), 1); }
 
   string Run(bool dda) {
-    Directory.CreateDirectory(Cfg.Buffer);
+    string buffer = Cfg.Buffer; Directory.CreateDirectory(buffer); Cfg.UseBuffer(buffer);
     string run = DateTime.UtcNow.ToString("yyyyMMddHHmmssff", CultureInfo.InvariantCulture);
-    IntPtr mon = Monitor(); Reload = false; string format = Cfg.Format;
+    IntPtr mon = Monitor(); Reload = false; string format = Cfg.Format, enc = Cfg.Encoder;
     int fps = Cfg.Fps, mbps = Cfg.Mbps, w = Cfg.Width, h = Cfg.Height;
     speakers.Clear(); mic.Clear();
     long ft; Native.GetSystemTimePreciseAsFileTime(out ft); long start = Clock.Now100();
@@ -310,19 +341,23 @@ class Recorder {
     string off = "(RTCTIME-" + unixUs + ")/1000000/TB-PTS";
     string grab = dda ? "ddagrab=output_idx=0:framerate=" + fps + ",hwdownload,format=bgra,scale=" + w + ":" + h
       : string.Format("gfxcapture=hmonitor={0}:capture_cursor=1:max_framerate={1}:width={2}:height={3}:resize_mode=scale_aspect:scale_mode=bicubic", (ulong)mon.ToInt64(), 144, w, h);   // grabbing faster than we record keeps motion even
+    // NVIDIA takes frames straight from the card; the processor needs them copied to memory first.
+    string codec = enc == "x264" ? "-c:v libx264 -preset veryfast" : "-c:v " + enc + "_nvenc -preset p4 -rc vbr";
+    if (enc == "x264") grab += (dda ? "" : ",hwdownload,format=bgra") + ",scale=out_color_matrix=bt601:out_range=tv,format=nv12";
     string args = "-hide_banner -nostdin -loglevel warning -progress pipe:1 -stats_period 0.5 -init_hw_device d3d11va " +
       "-thread_queue_size 1024 -f s16le -ar 48000 -ac 2 -i pipe:0 " +
       "-filter_complex \"" + grab + ",setpts='PTS+if(eq(N,0),st(0," + off + "),if(lt(N,120),st(0,min(ld(0)," + off + ")),ld(0)))',fps=" + fps + "[v]\" " +
-      "-map [v] -map 0:a -c:v h264_nvenc -preset p4 -rc vbr -b:v " + mbps + "M -maxrate " + mbps * 3 / 2 + "M -bufsize " + mbps * 2 + "M " +
+      "-map [v] -map 0:a " + codec + " -b:v " + mbps + "M -maxrate " + mbps * 3 / 2 + "M -bufsize " + mbps * 2 + "M " +
       "-g " + fps * 2 + " -forced-idr 1 -force_key_frames expr:gte(t,n_forced*2) " +
       // The encoder converts with the BT.601 matrix, so label it that way or colours shift.
-      "-bsf:v h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=6:video_full_range_flag=0 " +
+      "-bsf:v " + (enc == "av1" ? "av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=6:color_range=tv "
+        : (enc == "hevc" ? "hevc" : "h264") + "_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=6:video_full_range_flag=0 ") +
       // fifo writes from its own thread with a few minutes of room in memory, so a disk kept
       // busy by saving a clip can't stall the recording.
-      "-c:a aac -b:a 192k -max_interleave_delta 2000000 -f fifo -queue_size 20000 -fifo_format segment -format_opts segment_time=2:segment_format=mpegts \"" + Path.Combine(Cfg.Buffer, "r" + run + "-" + format + "_%06d.ts") + "\"";
+      "-c:a aac -b:a 192k -max_interleave_delta 2000000 -f fifo -queue_size 20000 -fifo_format segment -format_opts segment_time=2:segment_format=" + (enc == "av1" ? "nut:segment_format_options=write_index=0" : "mpegts") + " r" + run + "-" + format + "_%06d." + (enc == "av1" ? "nut" : "ts");
     var tail = new Queue<string>();
     using (var p = new Process()) {
-      p.StartInfo = new ProcessStartInfo(Cfg.Ffmpeg, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Cfg.Buffer };
+      p.StartInfo = new ProcessStartInfo(Cfg.Ffmpeg, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = buffer };
       frames = 0; frameAt = Clock.Now100();
       p.ErrorDataReceived += (s, e) => { if (e.Data != null && !e.Data.Contains("Guessed Channel Layout")) lock (tail) { tail.Enqueue(e.Data); if (tail.Count > 6) tail.Dequeue(); } };
       p.OutputDataReceived += (s, e) => {
@@ -383,7 +418,14 @@ class Recorder {
     while (true) {
       try {
         var cut = DateTime.UtcNow.AddMinutes(-Cfg.Minutes).AddSeconds(-45);
-        if (Directory.Exists(Cfg.Buffer)) foreach (var f in new DirectoryInfo(Cfg.Buffer).GetFiles("r*.ts")) if (f.LastWriteTimeUtc < cut) try { f.Delete(); } catch { }
+        foreach (var d in Thread.VolatileRead(ref Saver.Gathering) > 0 ? new string[0] : Cfg.Buffers) {
+          if (Directory.Exists(d)) foreach (var f in Saver.In(d)) if (f.LastWriteTimeUtc < cut) try { f.Delete(); } catch { }
+          // Forget a folder we moved away from once it is empty (an unplugged drive may come back).
+          if (Recording && !Reload && d != Cfg.Buffer && Directory.Exists(Path.GetPathRoot(d))) {
+            if (Directory.Exists(d)) { if (Directory.EnumerateFileSystemEntries(d).Any()) continue; Directory.Delete(d); }
+            Cfg.DropBuffer(d); Log.Say("old buffer folder is empty, removed: " + d);
+          }
+        }
       } catch { }
       Thread.Sleep(5000);
     }
@@ -412,17 +454,20 @@ static class Saver {
     Chime("Windows Notify System Generic.wav"); Work(() => Do(seconds));
   }
   static void Chime(string f) { try { new System.Media.SoundPlayer(Path.Combine(Environment.GetEnvironmentVariable("WINDIR"), "Media", f)).Play(); } catch { } }
-  static FileInfo[] Pieces() { return new DirectoryInfo(Cfg.Buffer).GetFiles("r*.ts").OrderBy(f => f.Name, StringComparer.Ordinal).ToArray(); }
+  public static IEnumerable<FileInfo> In(string d) { return new DirectoryInfo(d).GetFiles("r*_*").Where(f => f.Extension == ".ts" || f.Extension == ".nut"); }   // MPEG-TS can't hold AV1, so that goes in NUT
+  static FileInfo[] Pieces() { return Cfg.Buffers.Where(Directory.Exists).SelectMany(In).OrderBy(f => f.Name, StringComparer.Ordinal).ToArray(); }
 
   public static int Percent = -1, Waiting;      // for the display: progress of the current save, and how many follow
+  public static int Gathering;        // the sweeper waits while pieces are being set aside
   static long doneBytes, allBytes;
 
+  // av1_metadata drops the half-written last frame of an interrupted recording, which would make the mp4 unreadable.
   static void Join(string hold, List<string> names, string dst) {
     var list = new StringBuilder("ffconcat version 1.0\n"); int runs = 0;
-    foreach (var g in names.GroupBy(n => n.Split('_')[0])) { runs++; list.Append("file 'concat:" + string.Join("|", g.ToArray()) + "'\n"); }
+    foreach (var g in names.GroupBy(n => n.Split('_')[0])) { runs++; list.Append("file 'concat:" + string.Join("|", g.Select((n, i) => i > 0 && n.EndsWith(".nut") ? "subfile,,start,25,end,0,,:" + n : n).ToArray()) + "'\n"); }   // NUT starts with a 25-byte label that may only appear once
     File.WriteAllText(Path.Combine(hold, "list.txt"), list.ToString());
     var sw = Stopwatch.StartNew(); var err = new StringBuilder(); long want = names.Sum(n => new FileInfo(Path.Combine(hold, n)).Length);
-    var psi = new ProcessStartInfo(Cfg.Ffmpeg, "-hide_banner -nostdin -loglevel error -progress pipe:1 -stats_period 0.5 -y -protocol_whitelist file,concat -safe 0 -f concat -i list.txt -map 0:v -map 0:a -c copy -bsf:a aac_adtstoasc -f mp4 \"" + dst + ".part\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = hold };
+    var psi = new ProcessStartInfo(Cfg.Ffmpeg, "-hide_banner -nostdin -loglevel error -progress pipe:1 -stats_period 0.5 -y -protocol_whitelist file,concat,subfile -safe 0 -f concat -i list.txt -map 0:v -map 0:a -c copy " + (names[0].Contains("xhevc_") ? "-tag:v hvc1 " : names[0].Contains("xav1_") ? "-tag:v av01 -bsf:v av1_metadata " : "") + "-bsf:a aac_adtstoasc -f mp4 \"" + dst + ".part\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = hold };
     using (var p = Process.Start(psi)) {
       Native.Tie(p); try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
       p.ErrorDataReceived += (s, e) => { if (e.Data != null && err.Length < 2000) err.Append(e.Data + "\n"); }; p.BeginErrorReadLine();
@@ -433,6 +478,10 @@ static class Saver {
       long got = File.Exists(dst + ".part") ? new FileInfo(dst + ".part").Length : 0;
       if (p.ExitCode != 0 || got < want * 0.8) throw new Exception("joining failed (" + p.ExitCode + "), the raw pieces are kept in " + hold + " " + err);
     }
+    // ffmpeg can report success for a file that won't open, so open it before giving up the pieces.
+    using (var p = Process.Start(new ProcessStartInfo(Cfg.Ffmpeg, "-nostdin -loglevel quiet -i \"" + dst + ".part\" -map 0:v -c copy -frames:v 1 -f null -") { UseShellExecute = false, CreateNoWindow = true })) {
+      Native.Tie(p); p.WaitForExit(); if (p.ExitCode != 0) throw new Exception("the finished clip doesn't open, the raw pieces are kept in " + hold);
+    }
     if (File.Exists(dst)) File.Delete(dst);      // left by an interrupted save of this same clip
     File.Move(dst + ".part", dst); doneBytes += want;
     Log.Say("saved " + dst + " (" + new FileInfo(dst).Length / 1000000 + " MB, " + names.Count + " pieces, " + runs + " run(s), joined in " + sw.ElapsedMilliseconds + " ms)" + (err.Length > 0 ? " notes: " + err.ToString().Split('\n')[0] : ""));
@@ -442,23 +491,28 @@ static class Saver {
     DateTime at = DateTime.UtcNow, local = DateTime.Now;
     // Wait for the piece holding the key press to be finished (a newer one begins after it).
     for (int i = 0; i < 80; i++) { var l = Pieces().LastOrDefault(); if (l != null && l.CreationTimeUtc > at.AddSeconds(0.6)) break; Thread.Sleep(100); }
+    Interlocked.Increment(ref Gathering); string hold;
+    try { hold = Gather(seconds, at, local); } finally { Interlocked.Decrement(ref Gathering); }
+    Finish(hold);
+  }
+
+  static string Gather(double seconds, DateTime at, DateTime local) {
     var all = Pieces();
     if (all.Length > 0 && all[all.Length - 1].CreationTimeUtc > at.AddSeconds(0.6)) all = all.Take(all.Length - 1).ToArray();
     var pick = all.Where(f => { f.Refresh(); return f.LastWriteTimeUtc > at.AddSeconds(-seconds); }).ToArray();
     if (pick.Length == 0) throw new Exception("nothing recorded yet");
-    string hold = Path.Combine(Cfg.Buffer, "save-" + local.ToString("yyyyMMdd-HHmmss")), making = Path.Combine(Cfg.Buffer, "new-" + local.ToString("yyyyMMdd-HHmmss"));
+    string home = pick[pick.Length - 1].DirectoryName, hold = Path.Combine(home, "save-" + local.ToString("yyyyMMdd-HHmmss")), making = Path.Combine(home, "new-" + local.ToString("yyyyMMdd-HHmmss"));
     Directory.CreateDirectory(making);
-    // Hard links keep the pieces safe from the sweeper without copying anything.
+    // Hard links keep the pieces safe from the sweeper without copying anything (only pieces on another drive are copied).
     foreach (var f in pick) { string to = Path.Combine(making, f.Name); if (!Native.CreateHardLink(to, f.FullName, IntPtr.Zero)) f.CopyTo(to); }
-    Directory.Move(making, hold);
-    Finish(hold);
+    Directory.Move(making, hold); return hold;
   }
 
   // Turns a folder of kept pieces into a clip. The folder is only deleted once everything is
   // saved, so a save cut short by a crash or shutdown is redone at the next start.
   static void Finish(string hold) {
     lock (joining) {
-      var kept = new DirectoryInfo(hold).GetFiles("r*.ts").Where(f => f.Length > 0).OrderBy(f => f.Name, StringComparer.Ordinal).ToList();
+      var kept = In(hold).Where(f => f.Length > 0).OrderBy(f => f.Name, StringComparer.Ordinal).ToList();
       if (kept.Count == 0) { Directory.Delete(hold, true); throw new Exception("no footage to save"); }
       doneBytes = 0; allBytes = kept.Sum(f => f.Length); Percent = 0;
       try {
@@ -485,9 +539,41 @@ static class Saver {
   }
   public static void Resume() {
     try {
-      if (!Directory.Exists(Cfg.Buffer)) return;
-      foreach (var d in Directory.GetDirectories(Cfg.Buffer, "save-*").OrderBy(x => x, StringComparer.Ordinal)) { string h = d; Log.Say("finishing an interrupted save: " + h); Work(() => Finish(h)); }
+      foreach (var d in Cfg.Buffers.Concat(new[] { Cfg.Buffer }).Distinct(StringComparer.OrdinalIgnoreCase).Where(Directory.Exists).SelectMany(b => Directory.GetDirectories(b, "save-*")).OrderBy(x => x, StringComparer.Ordinal)) { string h = d; Log.Say("finishing an interrupted save: " + h); Work(() => Finish(h)); }
     } catch (Exception ex) { Log.Say("resume: " + ex.Message); }
+  }
+}
+
+// Starting with Windows: a scheduled task that runs us at sign-in with administrator rights, and
+// again within a minute if we ever stop. Turning it off disables the task.
+static class Startup {
+  static readonly string Exe = Application.ExecutablePath;
+  static int Schtasks(string args, bool admin, out string text) {
+    var psi = new ProcessStartInfo("schtasks.exe", args) { UseShellExecute = admin, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, RedirectStandardOutput = !admin, RedirectStandardError = !admin };
+    if (admin) psi.Verb = "runas";      // asks for permission only if we don't have it already
+    using (var p = Process.Start(psi)) {
+      text = ""; if (!admin) { p.ErrorDataReceived += (s, e) => { }; p.BeginErrorReadLine(); text = p.StandardOutput.ReadToEnd(); }
+      p.WaitForExit(); return p.ExitCode;
+    }
+  }
+  static string Xml(string s) { return System.Security.SecurityElement.Escape(s); }
+  static bool Ours(out bool enabled) {
+    string t; enabled = false; if (Schtasks("/query /tn ClipKeeper /xml", false, out t) != 0) return false;
+    int i = t.IndexOf("<Settings>"), j = t.IndexOf("</Settings>"); enabled = i >= 0 && j > i && !t.Substring(i, j - i).Contains("<Enabled>false</Enabled>");
+    return t.IndexOf(Xml(Exe), StringComparison.OrdinalIgnoreCase) >= 0 && t.Contains("--auto");
+  }
+  public static bool On { get { try { bool e; return Ours(out e) && e; } catch { return false; } } }
+  public static void Set(bool on) {
+    string t; bool e;
+    if (Ours(out e) || !on) { if (Schtasks("/change /tn ClipKeeper " + (on ? "/enable" : "/disable"), true, out t) != 0) throw new Exception("Windows refused to change the startup task"); return; }
+    string me = Xml(System.Security.Principal.WindowsIdentity.GetCurrent().Name), again = "<Repetition><Interval>PT1M</Interval></Repetition>", f = Path.Combine(Path.GetTempPath(), "clipkeeper-task.xml");
+    File.WriteAllText(f, "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+      "<RegistrationInfo><Description>Always-on replay buffer (ffmpeg).</Description></RegistrationInfo>" +
+      "<Triggers><TimeTrigger>" + again + "<StartBoundary>" + DateTime.Now.AddMinutes(1).ToString("s", CultureInfo.InvariantCulture) + "</StartBoundary></TimeTrigger><LogonTrigger>" + again + "<UserId>" + me + "</UserId></LogonTrigger></Triggers>" +
+      "<Principals><Principal id=\"Author\"><UserId>" + me + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>" +
+      "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>" +
+      "<Actions Context=\"Author\"><Exec><Command>" + Xml(Exe) + "</Command><Arguments>--auto</Arguments><WorkingDirectory>" + Xml(Cfg.Dir.TrimEnd('\\')) + "</WorkingDirectory></Exec></Actions></Task>", Encoding.Unicode);
+    try { if (Schtasks("/create /tn ClipKeeper /f /xml \"" + f + "\"", true, out t) != 0) throw new Exception("Windows refused to create the startup task"); } finally { File.Delete(f); }
   }
 }
 
@@ -532,6 +618,7 @@ class Pill : Form {
   protected override void OnFormClosing(FormClosingEventArgs e) { e.Cancel = e.CloseReason == CloseReason.UserClosing; }   // only Windows shutting down may close it
   public void Say(string s, bool isBad) { text = s; bad = isBad; until = Clock.Now100() + (isBad ? 80000000 : 50000000); }
   public void Status(bool recording, bool paused, bool down) {
+    if (Cfg.Dot == 2) { if (Visible) Hide(); shown = null; return; }
     long now = Clock.Now100(); string t = ""; int pc = -1; var c = paused ? Color.Gray : recording ? Color.FromArgb(70, 200, 120) : Color.Orange;
     if (now < until) { t = text; if (bad) c = Color.Orange; }
     else if (Saver.Waiting > 0) { pc = Math.Max(0, Saver.Percent); t = "Saving clip " + pc + "%" + (Saver.Waiting > 1 ? " (" + (Saver.Waiting - 1) + " more after this)" : ""); }
@@ -587,7 +674,7 @@ class SettingsForm : Form {
   static float GetScale() { using (var g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96f; }
   public static int S(int n) { return (int)(n * K); }
   readonly Recorder rec; readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 50 };
-  readonly Label status, videoHint, clipHint, mbpsText, pcText, micText; readonly Slider mbps, pc, mic; readonly Button dev, pcDev, ptt, save, dir;
+  readonly Label status, videoHint, clipHint, mbpsText, pcText, micText; readonly Slider mbps, pc, mic; readonly Button dev, pcDev, ptt, save, dir, buf; bool startup; string cant;
   Control pttRow; Button waiting; bool armed; int y; long applyAt; float pcLevel, micLevel; int slow;
   List<KeyValuePair<string, string>> mics, outs;
 
@@ -603,11 +690,11 @@ class SettingsForm : Form {
   void Head(string t) { y += 10; Text_(t, 24, y, 300, Color.White, 11.5f, true); y += 36; }
   Button Flat(string t) { var b = new Button { Text = t, FlatStyle = FlatStyle.Flat, BackColor = Panel_, ForeColor = Color.White, Font = new Font("Segoe UI", 9.5f), Cursor = Cursors.Hand }; b.FlatAppearance.BorderSize = 0; b.FlatAppearance.MouseOverBackColor = Line; return b; }
   // A row of choices, one lit up.
-  void Choice(string label, string[] names, Func<int> now, Action<int> pick) {
+  List<Button> Choice(string label, string[] names, Func<int> now, Action<int> pick) {
     Text_(label, 24, y, 120, Dim); int w = (356 - (names.Length - 1) * 6) / names.Length; var bs = new List<Button>();
     Action paint = () => { int n = now(); for (int i = 0; i < bs.Count; i++) { bs[i].BackColor = i == n ? Accent : Panel_; bs[i].FlatAppearance.MouseOverBackColor = i == n ? Accent : Line; } };
     for (int i = 0; i < names.Length; i++) { int me = i; var b = Add(Flat(names[i]), 150 + i * (w + 6), y, w, 30); b.Click += (s, e) => { pick(me); paint(); Changed(); }; bs.Add(b); }
-    paint(); repaint += paint; y += 40;
+    paint(); repaint += paint; y += 40; return bs;
   }
   Action repaint = () => { };
   Slider Slide(string label, int min, int max, int step, int val, out Label text, bool level) {
@@ -624,6 +711,12 @@ class SettingsForm : Form {
     Head("Video");
     int[] ws = { 2560, 1920, 1280 }, hs = { 1440, 1080, 720 }, fs = { 30, 60 };
     Choice("Resolution", new[] { "1440p", "1080p", "720p" }, () => Array.FindIndex(hs, h => h == Cfg.Height), i => { Cfg.Width = ws[i]; Cfg.Height = hs[i]; });
+    string[] encs = { "h264", "hevc", "av1", "x264" };
+    var eb = Choice("Encoder", new[] { "H.264", "HEVC", "AV1", "Software" }, () => Array.IndexOf(encs, Cfg.Encoder), i => {
+      cant = Encoders.Has(encs[i]) ? null : i == 2 ? "This PC can't encode AV1. It needs an RTX 40 series or newer." : "This PC can't encode that. It needs an NVIDIA card.";
+      if (cant == null) Cfg.Encoder = encs[i];
+    });
+    repaint += () => { for (int i = 0; i < encs.Length; i++) eb[i].ForeColor = Encoders.Has(encs[i]) ? Color.White : Color.FromArgb(105, 108, 115); }; repaint();
     Choice("Frame rate", new[] { "30 fps", "60 fps" }, () => Array.IndexOf(fs, Cfg.Fps), i => Cfg.Fps = fs[i]);
     mbps = Slide("Bitrate", 5, 150, 1, Cfg.Mbps, out mbpsText, false); mbps.Moved += () => { Cfg.Mbps = mbps.Value; Changed(); };
     y -= 8; videoHint = Text_("", 150, y, 356, Dim, 8.5f); y += 30;
@@ -634,9 +727,21 @@ class SettingsForm : Form {
     Text_("Save key", 24, y, 120, Dim); save = Add(Flat(""), 150, y, 175, 30); save.Click += (s, e) => Wait(save); y += 34;
     y += 6; Text_("Save to", 24, y, 120, Dim); dir = Add(Flat(""), 150, y, 260, 30); dir.TextAlign = ContentAlignment.MiddleLeft; dir.AutoEllipsis = true;
     dir.Click += (s, e) => PickFolder(); var open = Add(Flat("Open"), 416, y, 90, 30); open.Click += (s, e) => { Directory.CreateDirectory(Cfg.Clips); Process.Start("explorer.exe", "\"" + Cfg.Clips + "\""); }; y += 34;
+    y += 6; Text_("Buffer folder", 24, y, 120, Dim); buf = Add(Flat(""), 150, y, 260, 30); buf.TextAlign = ContentAlignment.MiddleLeft; buf.AutoEllipsis = true;
+    buf.Click += (s, e) => {
+      var m = new ContextMenuStrip(); m.Items.Add(new ToolStripMenuItem("Inside the clips folder", null, (p, q) => { Cfg.BufferDir = ""; Changed(); }) { Checked = Cfg.BufferDir == "" });
+      m.Items.Add(new ToolStripMenuItem("Choose a folder...", null, (p, q) => PickBuffer()) { Checked = Cfg.BufferDir != "" }); m.Show(buf, 0, buf.Height);
+    };
+    var openBuf = Add(Flat("Open"), 416, y, 90, 30); openBuf.Click += (s, e) => { try { Directory.CreateDirectory(Cfg.Buffer); } catch { } Process.Start("explorer.exe", "\"" + Cfg.Buffer + "\""); }; y += 34;
     clipHint = Text_("", 150, y, 356, Dim, 8.5f); y += 30;
 
-    Choice("On screen", new[] { "Dot and messages", "Messages only" }, () => 1 - Cfg.Dot, i => Cfg.Dot = 1 - i);
+    int[] dots = { 1, 0, 2 };
+    Choice("On screen", new[] { "Dot + messages", "Messages only", "Nothing" }, () => Array.IndexOf(dots, Cfg.Dot), i => Cfg.Dot = dots[i]);
+    startup = Startup.On;
+    Choice("Start with PC", new[] { "On", "Off" }, () => startup ? 0 : 1, i => {
+      try { Startup.Set(i == 0); } catch (Exception ex) { Log.Say("startup: " + ex.Message); MessageBox.Show(this, "Couldn't change it: " + ex.Message, "ClipKeeper"); }
+      startup = Startup.On; Log.Say("start with Windows: " + (startup ? "on" : "off"));
+    });
 
     Head("Sound");
     pc = Slide("PC sound", 0, 200, 5, Cfg.PcVolume, out pcText, true); pc.Mark = 100; pc.Moved += () => { Cfg.PcVolume = pc.Value; Changed(); };
@@ -673,6 +778,7 @@ class SettingsForm : Form {
   public void Open() {
     if (!Visible) {
       before = Native.GetForegroundWindow(); mics = Sound.Devices(true); outs = Sound.Devices(false); mbps.Value = Cfg.Mbps; pc.Value = Cfg.PcVolume; mic.Value = Cfg.MicVolume; repaint(); Show_();
+      ThreadPool.QueueUserWorkItem(_ => { bool on = Startup.On; try { BeginInvoke(new Action(() => { if (on != startup) { startup = on; repaint(); } })); } catch { } });   // asking Windows takes a moment
       var b = Screen.PrimaryScreen.WorkingArea; Location = new Point(b.Left + (b.Width - Width) / 2, b.Top + (b.Height - Height) / 2);
     }
     Show(); Activate(); Native.SetForegroundWindow(Handle);
@@ -681,29 +787,36 @@ class SettingsForm : Form {
   }
   void Shut() { waiting = null; if (applyAt != 0) Apply(); Hide(); if (before != IntPtr.Zero) Native.SetForegroundWindow(before); }   // back to the game
   protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Escape && waiting == null) Shut(); base.OnKeyDown(e); }
-  void PickFolder() {
-    using (var f = new FolderBrowserDialog { Description = "Where should clips be saved?", SelectedPath = Cfg.Clips }) {
-      if (f.ShowDialog(this) != DialogResult.OK) return;
+  // Asks for a folder and checks it can be written to; null if cancelled or not usable.
+  string Ask(string question, string now) {
+    using (var f = new FolderBrowserDialog { Description = question, SelectedPath = now }) {
+      if (f.ShowDialog(this) != DialogResult.OK) return null;
       try { string t = Path.Combine(f.SelectedPath, ".clipkeeper-test"); File.WriteAllText(t, ""); File.Delete(t); }
-      catch (Exception ex) { MessageBox.Show(this, "Can't save there: " + ex.Message, "ClipKeeper"); return; }
-      Cfg.Clips = f.SelectedPath; Changed();
+      catch (Exception ex) { MessageBox.Show(this, "Can't save there: " + ex.Message, "ClipKeeper"); return null; }
+      return f.SelectedPath;
     }
+  }
+  void PickFolder() { string d = Ask("Where should clips be saved?", Cfg.Clips); if (d != null) { Cfg.Clips = d; Changed(); } }
+  void PickBuffer() {   // always a folder of our own, since old files in it get deleted
+    string d = Ask("Where should the last few minutes be kept? A \"ClipKeeper buffer\" folder is made there.", Cfg.BufferDir != "" ? Cfg.BufferDir : Cfg.Clips); if (d == null) return;
+    Cfg.BufferDir = string.Equals(Path.GetFileName(d), "ClipKeeper buffer", StringComparison.OrdinalIgnoreCase) ? d : Path.Combine(d, "ClipKeeper buffer"); Changed();
   }
   void Wait(Button b) { waiting = b; armed = false; b.Text = "Press a key..."; ActiveControl = null; }
   protected override bool ProcessCmdKey(ref Message m, Keys k) { return waiting != null || base.ProcessCmdKey(ref m, k); }
 
   void Changed() { applyAt = Clock.Now100() + 7000000; Show_(); }   // wait for the slider to settle before restarting ffmpeg
   protected override void OnFormClosing(FormClosingEventArgs e) { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Shut(); } base.OnFormClosing(e); }
-  string applied = Cfg.Format;
-  void Apply() { applyAt = 0; Cfg.Save(); if (Cfg.Format != applied) { applied = Cfg.Format; if (rec != null) rec.Reload = true; } }
+  string applied = Cfg.Setup;
+  void Apply() { applyAt = 0; Cfg.Save(); if (Cfg.Setup != applied) { applied = Cfg.Setup; if (rec != null) rec.Reload = true; } }
 
+  static string Free(string d) { try { return new DriveInfo(Path.GetPathRoot(d)).AvailableFreeSpace / 1000000000 + " GB"; } catch { return "unknown"; } }
   void Show_() {
     mbpsText.Text = Cfg.Mbps + " Mbps"; pcText.Text = Cfg.PcVolume + "%"; micText.Text = Cfg.MicVolume + "%";
-    int good = Math.Max(5, (int)Math.Round(Cfg.Width * (double)Cfg.Height * Cfg.Fps * 0.18 / 1e6)); mbps.Mark = good; mbps.Invalidate();
-    videoHint.Text = "About " + good + " Mbps looks good at these settings.";
-    double gb = (Cfg.Mbps + 0.2) * Cfg.Minutes * 60 / 8000; string free = "";
-    try { free = ", " + new DriveInfo(Path.GetPathRoot(Cfg.Clips)).AvailableFreeSpace / 1000000000 + " GB free"; } catch { }
-    clipHint.Text = "A full clip is about " + gb.ToString("0.0") + " GB" + free + ".";
+    int good = Math.Max(5, (int)Math.Round(Cfg.Width * (double)Cfg.Height * Cfg.Fps * (Cfg.Encoder == "av1" ? 0.1 : Cfg.Encoder == "hevc" ? 0.12 : 0.18) / 1e6)); mbps.Mark = good; mbps.Invalidate();
+    videoHint.Text = cant != null ? cant : !Encoders.Has(Cfg.Encoder) ? "This PC doesn't have that encoder. Pick another." : "About " + good + " Mbps looks good. " + (Cfg.Encoder == "x264" ? "Uses the processor; may slow games." : "Encodes on the NVIDIA card.");
+    double gb = (Cfg.Mbps + 0.2) * Cfg.Minutes * 60 / 8000; string c = Free(Cfg.Clips), f = Free(Cfg.Buffer);
+    clipHint.Text = "Clip and buffer: about " + gb.ToString("0.0") + " GB each. Free: " + (Path.GetPathRoot(Cfg.Clips) == Path.GetPathRoot(Cfg.Buffer) ? c : c + ", buffer " + f) + ".";
+    buf.Text = Cfg.BufferDir == "" ? "Inside the clips folder" : Cfg.BufferDir;
     dir.Text = Cfg.Clips;
     if (waiting != save) save.Text = "Alt + " + KeyName(Cfg.SaveKey); if (waiting != ptt) ptt.Text = KeyName(Cfg.PttKey);
     dev.Text = DeviceName(Cfg.MicDevice, mics); pcDev.Text = DeviceName(Cfg.PcDevice, outs);
@@ -722,7 +835,7 @@ class SettingsForm : Form {
     micLevel = Cfg.Mic == "off" ? 0 : Fall(micLevel, rec.mic, Cfg.MicVolume); mic.Level = micLevel; mic.Invalidate();
     if (++slow % 10 == 0) status.Text = Saver.Waiting > 0 ? "Saving clip " + Math.Max(0, Saver.Percent) + "%" : rec.Paused ? "Paused" : rec.Recording ? "\u25CF Recording" : "Restarting...";
     status.ForeColor = rec.Recording ? Color.FromArgb(70, 200, 120) : Dim;
-    if (applyAt == 0 && Cfg.Format != applied) { applied = Cfg.Format; mbps.Value = Cfg.Mbps; repaint(); Show_(); }   // settings.txt was edited
+    if (applyAt == 0 && Cfg.Setup != applied) { applied = Cfg.Setup; mbps.Value = Cfg.Mbps; repaint(); Show_(); }   // settings.txt was edited
   }
 }
 
@@ -732,15 +845,17 @@ static class Program {
   [STAThread] static void Main(string[] a) {
     Log.File = Path.Combine(Cfg.Dir, "clipkeeper.log");
     if (a.Length == 2 && a[0] == "--shot") {   // draws the settings window into a picture, for testing
-      Native.SetProcessDPIAware(); Cfg.Load(); var f = new SettingsForm(null) { StartPosition = FormStartPosition.Manual, Location = new Point(-9000, -9000) }; f.Show(); Application.DoEvents();
+      Native.SetProcessDPIAware(); Cfg.Load(); Encoders.Try(); var f = new SettingsForm(null) { StartPosition = FormStartPosition.Manual, Location = new Point(-9000, -9000) }; f.Show(); Application.DoEvents();
       using (var b = new Bitmap(f.Width, f.Height)) { f.DrawToBitmap(b, new Rectangle(0, 0, f.Width, f.Height)); b.Save(a[1]); }
       Cfg.Dot = 1; Saver.Percent = 42; var o = new Pill(); foreach (int n in new[] { 0, 2 }) { Saver.Waiting = n; o.Status(true, false, false); using (var b = new Bitmap(o.Width, o.Height)) { o.DrawToBitmap(b, new Rectangle(0, 0, o.Width, o.Height)); b.Save(a[1] + ".pill" + n + ".png"); } } return;
     }
-    bool first; var mutex = new Mutex(true, @"Local\ClipKeeper", out first); if (!first) { File.WriteAllText(Path.Combine(Cfg.Dir, "open.now"), ""); return; }   // already running: show its settings
+    if (a.Length == 2 && a[0] == "--startup") { try { Startup.Set(a[1] == "on"); } catch (Exception ex) { Log.Say("startup: " + ex.Message); Environment.Exit(1); } return; }   // used by install.ps1
+    bool first; var mutex = new Mutex(true, @"Local\ClipKeeper", out first); if (!first) { if (!a.Contains("--auto")) File.WriteAllText(Path.Combine(Cfg.Dir, "open.now"), ""); return; }   // already running: show its settings
     Native.SetProcessDPIAware();
     AppDomain.CurrentDomain.UnhandledException += (s, e) => { Log.Say("CRASH: " + e.ExceptionObject); Environment.Exit(1); };   // the scheduled task starts us again
     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
-    Cfg.Load(); Log.Say("ClipKeeper started");
+    if (Cfg.Ffmpeg == null) { Log.Say("ffmpeg.exe not found"); if (!a.Contains("--auto")) MessageBox.Show("ClipKeeper needs ffmpeg 8.1 or newer. Install it by running this in a terminal, then start ClipKeeper again:\n\nwinget install BtbN.FFmpeg.GPL.8.1", "ClipKeeper"); return; }
+    Cfg.Load(); Log.Say("ClipKeeper started"); new Thread(Encoders.Try) { IsBackground = true }.Start();
     var rec = new Recorder();
     Action<int> overlayKey = null; int overlayVk = Cfg.OverlayKey;
     var keys = new Thread(() => {
@@ -754,7 +869,7 @@ static class Program {
           wasOverlay = o;
           if (Native.Down(Cfg.PttKey)) rec.Ptt();
           if (++n % 60 == 0 && File.Exists(ask)) { double s; double.TryParse(File.ReadAllText(ask), out s); File.Delete(ask); Saver.Save(s > 0 ? s : Cfg.Minutes * 60); }
-          if (n % 60 == 0 && Cfg.EditedOutside()) { string was2 = Cfg.Format; Thread.Sleep(100); Cfg.Load(); if (Cfg.Format != was2) rec.Reload = true; Log.Say("settings file reloaded"); }
+          if (n % 60 == 0 && Cfg.EditedOutside()) { string was2 = Cfg.Setup; Thread.Sleep(100); Cfg.Load(); if (Cfg.Setup != was2) rec.Reload = true; Log.Say("settings file reloaded"); }
         } catch (Exception ex) { Log.Say("keys: " + ex.Message); Thread.Sleep(1000); }
         Thread.Sleep(15);
       }

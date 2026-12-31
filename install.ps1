@@ -11,18 +11,15 @@ if (!(Test-Path "$d\ffmpeg.exe")) {
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /o+ /platform:x64 /target:winexe "/out:$d\new.exe" '/r:System.Windows.Forms.dll,System.Drawing.dll,System.Core.dll' "$PSScriptRoot\ClipKeeper.cs"
 if ($LASTEXITCODE) { throw 'build failed; the installed version was left alone' }
 
+$off = (Get-ScheduledTask ClipKeeper -ErrorAction SilentlyContinue).State -eq 'Disabled'   # "Start with PC" was turned off: keep it off
 Stop-ScheduledTask ClipKeeper -ErrorAction SilentlyContinue
 Get-Process ClipKeeper -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 1
 Move-Item "$d\new.exe" "$d\ClipKeeper.exe" -Force
 
-$a = New-ScheduledTaskAction -Execute "$d\ClipKeeper.exe" -WorkingDirectory $d
-$logon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(5) -RepetitionInterval (New-TimeSpan -Minutes 1)
-$logon.Repetition = $every.Repetition
-$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
-$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4
-Register-ScheduledTask ClipKeeper -Action $a -Trigger $logon, $every -Principal $p -Settings $s -Force -Description 'Always-on replay buffer (ffmpeg).' | Out-Null
+# The app makes its own startup task.
+if ((Start-Process "$d\ClipKeeper.exe" '--startup on' -Wait -PassThru).ExitCode) { throw "could not create the startup task; see $d\clipkeeper.log" }
 Start-ScheduledTask ClipKeeper
+if ($off) { Start-Sleep 2; Disable-ScheduledTask ClipKeeper | Out-Null }
 
 # Start menu entry: opens the settings of the running app.
 $l = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\ClipKeeper.lnk")

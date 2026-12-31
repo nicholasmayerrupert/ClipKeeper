@@ -6,7 +6,15 @@ It copies the screen through Windows and does not open, hook or inject into game
 
 ## Install
 
-Needs an NVIDIA graphics card and ffmpeg 8.1 or newer (`winget install BtbN.FFmpeg.GPL.8.1`). From an administrator PowerShell in this folder:
+Needs Windows 11, an NVIDIA graphics card (or a fast processor, with the Software encoder) and ffmpeg 8.1 or newer:
+
+```
+winget install BtbN.FFmpeg.GPL.8.1
+```
+
+Then download `ClipKeeper.exe` from [Releases](https://github.com/nicholasmayerrupert/ClipKeeper/releases/latest), put it in a folder of its own (its settings and log are kept beside it), run it, and set "Start with PC" to On in the overlay (Alt+Z). The exe isn't signed, so Windows may warn the first time.
+
+Or build it yourself. From an administrator PowerShell in this folder:
 
 ```
 powershell -ExecutionPolicy Bypass -File install.ps1
@@ -17,17 +25,19 @@ This builds the app with the C# compiler that ships with Windows, installs it to
 ## Use
 
 - Alt+F10 saves a clip. The corner shows the save progress, then "Clip saved" with a second chime. If the app or PC stops mid-save, the save is finished at the next start.
-- The dot in the top right corner is green while recording. You can turn it off in the overlay.
-- Alt+Z opens and closes the overlay (also: double-click the tray dot): resolution, frame rate, bitrate, clip length, save folder, sound device, microphone, and separate volumes for the microphone and PC sound. The dot is green while recording and orange while restarting.
+- The dot in the top right corner is green while recording. In the overlay you can turn off the dot, or everything on screen; the sounds stay.
+- Alt+Z opens and closes the overlay (also: double-click the tray dot): resolution, encoder, frame rate, bitrate, clip length, save folder, buffer folder, start with PC, sound device, microphone, and separate volumes for the microphone and PC sound. The dot is green while recording and orange while restarting.
 - The overlay and messages are ordinary windows on top of the game. They don't appear in recordings.
 - Volume changes apply to what is recorded from then on. Video changes restart ffmpeg and skip about a second. A clip that spans a video change is saved as one file per setting.
+- Encoders: H.264, HEVC and AV1 run on the NVIDIA card; Software (x264) runs on the processor and may slow games down. H.264 plays everywhere. HEVC and AV1 look as good at a lower bitrate, but some apps can't play them. AV1 needs an RTX 40 series card or newer. Encoders your PC doesn't have are greyed out.
+- "Start with PC" also starts ClipKeeper again within a minute if it ever stops. Off turns off both.
 - By default the microphone is recorded only while you hold `` ` ``.
 
 ## Files
 
-In `%LOCALAPPDATA%\ClipKeeper`: `settings.txt` (edits apply within a second or two) and `clipkeeper.log` (look here first if something is wrong). Writing a number of seconds to `save.now` there saves a clip of that length.
+Next to the app (`%LOCALAPPDATA%\ClipKeeper` if you used `install.ps1`): `settings.txt` (edits apply within a second or two) and `clipkeeper.log` (look here first if something is wrong). Writing a number of seconds to `save.now` there saves a clip of that length.
 
-The rolling buffer sits in a `buffer` folder next to where clips were first saved. Moving the clips folder leaves it there; change `buffer=` in `settings.txt` to move it.
+The rolling buffer sits in a `buffer` folder inside the clips folder, unless you choose another place for it in the overlay. After a move, footage in the old folder still counts for saves until it is too old, and then the old folder is removed.
 
 ## Uninstall
 
