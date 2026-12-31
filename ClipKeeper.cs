@@ -1,6 +1,6 @@
 // ClipKeeper: an always-on replay buffer. ffmpeg records the main screen and sound into
 // 2-second pieces; this app keeps ffmpeg alive (forever), deletes old pieces, and joins the
-// last 20 minutes into an mp4 on Alt+F10. It never opens, hooks or injects into a game.
+// last few minutes into an mp4 on Alt+F10. It never opens, hooks or injects into a game.
 // install.ps1 builds it with the C# compiler that ships with Windows (C# 5).
 using System;
 using System.Collections.Generic;
@@ -8,6 +8,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -74,7 +75,7 @@ static class Log {
 static class Cfg {
   public static string Dir = AppDomain.CurrentDomain.BaseDirectory;
   public static string Clips = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ClipKeeper"), Mic = "ptt", MicDevice = "", PcDevice = "", Encoder = "h264", BufferDir = "";
-  public static int Minutes = 20, Mbps = 40, Fps = 60, Width = 2560, Height = 1440, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, Dot = 1, PcVolume = 100, MicVolume = 100;
+  public static int Seconds = 1200, Ram = 0, Mbps = 40, Fps = 60, Width = 2560, Height = 1440, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, Dot = 1, PcVolume = 100, MicVolume = 100;
   static string F { get { return Path.Combine(Dir, "settings.txt"); } }
   static DateTime seen;
   static string ffmpeg;
@@ -94,7 +95,11 @@ static class Cfg {
   public static void DropBuffer(string d) { lock (bl) buffers = buffers.Where(b => !Same(b, d)).ToArray(); Save(); }
   // Pieces can only be joined with others recorded in the same format, so it goes in their names.
   public static string Format { get { return Width + "x" + Height + "x" + Fps + "x" + Mbps + (Encoder == "h264" ? "" : "x" + Encoder); } }
-  public static string Setup { get { return Format + " in " + Buffer; } }   // a change here restarts ffmpeg
+  public static string Setup { get { return Format + " in " + (RamOn ? "memory" : Buffer); } }   // a change here restarts ffmpeg
+  public const int MinLength = 10, MaxLength = 7200;
+  // Expected size of the buffer, and whether it is kept in memory: only if it fits in half of it.
+  public static double Size { get { return (Mbps + 0.2) * 125000 * Seconds; } }
+  public static bool RamOn { get { return Ram == 1 && Size <= Memory.Limit; } }
   static int In(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
   public static void Load() {
     if (File.Exists(F)) foreach (var l in File.ReadAllLines(F)) {
@@ -104,7 +109,7 @@ static class Cfg {
       else if (k == "usedbuffers") { lock (bl) if (buffers.Length == 0) buffers = v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries); }
       else if (k == "mic" && (v == "ptt" || v == "on" || v == "off")) Mic = v; else if (k == "micdevice") MicDevice = v; else if (k == "pcdevice") PcDevice = v;
       else if (int.TryParse(v, out n)) {
-        if (k == "minutes") Minutes = In(n, 1, 120); else if (k == "mbps") Mbps = In(n, 2, 200); else if (k == "fps") Fps = n <= 30 ? 30 : 60;
+        if (k == "seconds") Seconds = In(n, MinLength, MaxLength); else if (k == "minutes") Seconds = In(n, 1, 120) * 60; else if (k == "ram") Ram = n == 0 ? 0 : 1; else if (k == "mbps") Mbps = In(n, 2, 200); else if (k == "fps") Fps = n <= 30 ? 30 : 60;
         else if (k == "width") Width = In(n, 320, 7680) & ~1; else if (k == "height") Height = In(n, 240, 4320) & ~1;
         else if (k == "pttkey") PttKey = In(n, 1, 254); else if (k == "savekey") SaveKey = In(n, 1, 254); else if (k == "dot") Dot = In(n, 0, 2); else if (k == "overlaykey") OverlayKey = In(n, 1, 254);
         else if (k == "pcvolume") PcVolume = In(n, 0, 400); else if (k == "micvolume") MicVolume = In(n, 0, 400); }
@@ -115,14 +120,79 @@ static class Cfg {
   public static void Save() {
     lock (bl) try {
       File.WriteAllText(F, string.Format("# ClipKeeper settings; edits apply within a second or two. mic = ptt, on or off. encoder = h264, hevc, av1 (all NVIDIA) or x264 (software). dot = 1 (dot and messages), 0 (messages only) or 2 (nothing on screen). Volumes are percent.\r\n" +
-        "# buffer is empty to keep it inside the clips folder. usedbuffers is kept by the app.\r\n" +
+        "# buffer is empty to keep it inside the clips folder. usedbuffers is kept by the app. ram = 1 keeps the buffer in memory. seconds = clip length.\r\n" +
         "# Keys are Windows key codes (121 = F10, 192 = `); saving is Alt + savekey. The overlay is Alt + overlaykey (read at start). micdevice and pcdevice are empty for the Windows default.\r\n" +
-        "clips={0}\r\nbuffer={12}\r\nminutes={1}\r\nmbps={2}\r\nfps={3}\r\nwidth={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\nencoder={16}\r\nusedbuffers={17}\r\n",
-        Clips, Minutes, Mbps, Fps, Width, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, BufferDir, OverlayKey, Dot, PcDevice, Encoder, string.Join("|", buffers)));
+        "clips={0}\r\nbuffer={12}\r\nram={18}\r\nseconds={1}\r\nmbps={2}\r\nfps={3}\r\nwidth={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\nencoder={16}\r\nusedbuffers={17}\r\n",
+        Clips, Seconds, Mbps, Fps, Width, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, BufferDir, OverlayKey, Dot, PcDevice, Encoder, string.Join("|", buffers), Ram));
       seen = File.GetLastWriteTimeUtc(F);
     } catch (Exception ex) { Log.Say("settings not saved: " + ex.Message); }
   }
   public static bool EditedOutside() { return File.Exists(F) && File.GetLastWriteTimeUtc(F) != seen; }
+}
+
+// One 2-second piece of footage, in a file or in memory.
+class Piece {
+  public string Name; public DateTime Made, Written; public FileInfo File; public List<byte[]> Data; public long Length;
+}
+
+// The buffer when it is kept in memory. ffmpeg writes each piece to a named pipe instead of a file.
+static class Memory {
+  const int Chunk = 1 << 20;
+  static readonly List<Piece> pieces = new List<Piece>(); static readonly Stack<byte[]> spare = new Stack<byte[]>(); static long used;
+  [StructLayout(LayoutKind.Sequential)] struct Status { public uint Len, Load; public ulong Total, B, C, D, E, F, G; }
+  [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref Status s);
+  public static readonly long Total = Ask(), Limit = Total / 2;
+  static long Ask() { var s = new Status { Len = 64 }; return GlobalMemoryStatusEx(ref s) ? (long)s.Total : 0; }
+
+  public static Piece[] All() { lock (pieces) return pieces.Where(p => p.Length > 0).ToArray(); }
+  // Memory is reused for new pieces, except while a save may still be reading it.
+  static void Drop(int i) {
+    var p = pieces[i]; pieces.RemoveAt(i); used -= (long)p.Data.Count * Chunk;
+    if (Thread.VolatileRead(ref Saver.Gathering) == 0) foreach (var c in p.Data) if (spare.Count < 64) spare.Push(c);
+  }
+  public static void Sweep(DateTime cut) {
+    int n = 0; lock (pieces) for (int i = pieces.Count - 1; i >= 0; i--) if (pieces[i].Written < cut) { n += pieces[i].Data.Count; Drop(i); }
+    if (n > 200) GC.Collect();      // the buffer got shorter or was turned off: give the memory back now
+  }
+  static void Add(Piece p, byte[] b, int n) {
+    lock (pieces) for (int at = 0; at < n; ) {
+      int off = (int)(p.Length % Chunk);
+      if (off == 0) {
+        while (used + Chunk > Limit && pieces.Count > 1 && pieces[0] != p) Drop(0);
+        p.Data.Add(spare.Count > 0 ? spare.Pop() : new byte[Chunk]); used += Chunk;
+      }
+      int k = Math.Min(n - at, Chunk - off); System.Buffer.BlockCopy(b, at, p.Data[p.Data.Count - 1], off, k); at += k; p.Length += k; p.Written = DateTime.UtcNow;
+    }
+  }
+  public static void WriteTo(Piece p, string file) {
+    long left = p.Length; using (var f = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.Read, Chunk)) for (int i = 0; left > 0; i++) { int k = (int)Math.Min(left, Chunk); f.Write(p.Data[i], 0, k); left -= k; }
+  }
+
+  // Receives the pieces of one ffmpeg run. A few pipes are always waiting, so the next piece never has to.
+  public class Feed : IDisposable {
+    public const string Root = @"\\.\pipe\";
+    readonly string stem, ext; int next; bool over; readonly List<NamedPipeServerStream> waiting = new List<NamedPipeServerStream>();
+    public Feed(string stem, string ext) { this.stem = stem; this.ext = ext; for (int i = 0; i < 4; i++) Offer(); }
+    void Offer() {
+      lock (waiting) {
+        if (over) return;
+        string name = stem + (next++).ToString("000000") + ext;
+        var s = new NamedPipeServerStream(name, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, Chunk, 0); waiting.Add(s);
+        s.BeginWaitForConnection(a => {
+          try { s.EndWaitForConnection(a); } catch { return; }       // closed unused at the end of the run
+          lock (waiting) waiting.Remove(s);
+          new Thread(() => {
+            try {
+              Offer(); var p = new Piece { Name = name, Made = DateTime.UtcNow, Written = DateTime.UtcNow, Data = new List<byte[]>() }; lock (pieces) pieces.Add(p);
+              var b = new byte[65536]; int n; while ((n = s.Read(b, 0, b.Length)) > 0) Add(p, b, n);
+            } catch (Exception ex) { Log.Say("memory buffer: " + ex.Message); }    // ffmpeg then fails and is started again
+            finally { s.Dispose(); }
+          }) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
+        }, null);
+      }
+    }
+    public void Dispose() { lock (waiting) { over = true; foreach (var s in waiting) s.Dispose(); waiting.Clear(); } }
+  }
 }
 
 // Which encoders this PC has, found by trying each one on a few black frames.
@@ -329,7 +399,7 @@ class Recorder {
   static IntPtr Monitor() { return Native.MonitorFromPoint(new Native.POINT(), 1); }
 
   string Run(bool dda) {
-    string buffer = Cfg.Buffer; Directory.CreateDirectory(buffer); Cfg.UseBuffer(buffer);
+    bool ram = Cfg.RamOn; string buffer = ram ? Cfg.Dir : Cfg.Buffer; if (!ram) { Directory.CreateDirectory(buffer); Cfg.UseBuffer(buffer); }
     string run = DateTime.UtcNow.ToString("yyyyMMddHHmmssff", CultureInfo.InvariantCulture);
     IntPtr mon = Monitor(); Reload = false; string format = Cfg.Format, enc = Cfg.Encoder;
     int fps = Cfg.Fps, mbps = Cfg.Mbps, w = Cfg.Width, h = Cfg.Height;
@@ -344,6 +414,7 @@ class Recorder {
     // NVIDIA takes frames straight from the card; the processor needs them copied to memory first.
     string codec = enc == "x264" ? "-c:v libx264 -preset veryfast" : "-c:v " + enc + "_nvenc -preset p4 -rc vbr";
     if (enc == "x264") grab += (dda ? "" : ",hwdownload,format=bgra") + ",scale=out_color_matrix=bt601:out_range=tv,format=nv12";
+    string stem = "r" + run + "-" + format + "_", ext = enc == "av1" ? ".nut" : ".ts";
     string args = "-hide_banner -nostdin -loglevel warning -progress pipe:1 -stats_period 0.5 -init_hw_device d3d11va " +
       "-thread_queue_size 1024 -f s16le -ar 48000 -ac 2 -i pipe:0 " +
       "-filter_complex \"" + grab + ",setpts='PTS+if(eq(N,0),st(0," + off + "),if(lt(N,120),st(0,min(ld(0)," + off + ")),ld(0)))',fps=" + fps + "[v]\" " +
@@ -354,9 +425,9 @@ class Recorder {
         : (enc == "hevc" ? "hevc" : "h264") + "_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=6:video_full_range_flag=0 ") +
       // fifo writes from its own thread with a few minutes of room in memory, so a disk kept
       // busy by saving a clip can't stall the recording.
-      "-c:a aac -b:a 192k -max_interleave_delta 2000000 -f fifo -queue_size 20000 -fifo_format segment -format_opts segment_time=2:segment_format=" + (enc == "av1" ? "nut:segment_format_options=write_index=0" : "mpegts") + " r" + run + "-" + format + "_%06d." + (enc == "av1" ? "nut" : "ts");
+      "-c:a aac -b:a 192k -max_interleave_delta 2000000 -f fifo -queue_size 20000 -fifo_format segment -format_opts segment_time=2:segment_format=" + (enc == "av1" ? "nut:segment_format_options=write_index=0" : "mpegts") + " " + (ram ? Memory.Feed.Root : "") + stem + "%06d" + ext;
     var tail = new Queue<string>();
-    using (var p = new Process()) {
+    using (ram ? new Memory.Feed(stem, ext) : null) using (var p = new Process()) {
       p.StartInfo = new ProcessStartInfo(Cfg.Ffmpeg, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = buffer };
       frames = 0; frameAt = Clock.Now100();
       p.ErrorDataReceived += (s, e) => { if (e.Data != null && !e.Data.Contains("Guessed Channel Layout")) lock (tail) { tail.Enqueue(e.Data); if (tail.Count > 6) tail.Dequeue(); } };
@@ -417,7 +488,7 @@ class Recorder {
   void Sweep() {
     while (true) {
       try {
-        var cut = DateTime.UtcNow.AddMinutes(-Cfg.Minutes).AddSeconds(-45);
+        var cut = DateTime.UtcNow.AddSeconds(-Cfg.Seconds - 45); if (Thread.VolatileRead(ref Saver.Gathering) == 0) Memory.Sweep(cut);
         foreach (var d in Thread.VolatileRead(ref Saver.Gathering) > 0 ? new string[0] : Cfg.Buffers) {
           if (Directory.Exists(d)) foreach (var f in Saver.In(d)) if (f.LastWriteTimeUtc < cut) try { f.Delete(); } catch { }
           // Forget a folder we moved away from once it is empty (an unplugged drive may come back).
@@ -455,7 +526,10 @@ static class Saver {
   }
   static void Chime(string f) { try { new System.Media.SoundPlayer(Path.Combine(Environment.GetEnvironmentVariable("WINDIR"), "Media", f)).Play(); } catch { } }
   public static IEnumerable<FileInfo> In(string d) { return new DirectoryInfo(d).GetFiles("r*_*").Where(f => f.Extension == ".ts" || f.Extension == ".nut"); }   // MPEG-TS can't hold AV1, so that goes in NUT
-  static FileInfo[] Pieces() { return Cfg.Buffers.Where(Directory.Exists).SelectMany(In).OrderBy(f => f.Name, StringComparer.Ordinal).ToArray(); }
+  static Piece[] Pieces() {
+    return Cfg.Buffers.Where(Directory.Exists).SelectMany(In).Select(f => new Piece { Name = f.Name, Made = f.CreationTimeUtc, Written = f.LastWriteTimeUtc, File = f })
+      .Concat(Memory.All()).OrderBy(p => p.Name, StringComparer.Ordinal).ToArray();
+  }
 
   public static int Percent = -1, Waiting;      // for the display: progress of the current save, and how many follow
   public static int Gathering;        // the sweeper waits while pieces are being set aside
@@ -490,7 +564,7 @@ static class Saver {
   static void Do(double seconds) {
     DateTime at = DateTime.UtcNow, local = DateTime.Now;
     // Wait for the piece holding the key press to be finished (a newer one begins after it).
-    for (int i = 0; i < 80; i++) { var l = Pieces().LastOrDefault(); if (l != null && l.CreationTimeUtc > at.AddSeconds(0.6)) break; Thread.Sleep(100); }
+    for (int i = 0; i < 80; i++) { var l = Pieces().LastOrDefault(); if (l != null && l.Made > at.AddSeconds(0.6)) break; Thread.Sleep(100); }
     Interlocked.Increment(ref Gathering); string hold;
     try { hold = Gather(seconds, at, local); } finally { Interlocked.Decrement(ref Gathering); }
     Finish(hold);
@@ -498,13 +572,13 @@ static class Saver {
 
   static string Gather(double seconds, DateTime at, DateTime local) {
     var all = Pieces();
-    if (all.Length > 0 && all[all.Length - 1].CreationTimeUtc > at.AddSeconds(0.6)) all = all.Take(all.Length - 1).ToArray();
-    var pick = all.Where(f => { f.Refresh(); return f.LastWriteTimeUtc > at.AddSeconds(-seconds); }).ToArray();
+    if (all.Length > 0 && all[all.Length - 1].Made > at.AddSeconds(0.6)) all = all.Take(all.Length - 1).ToArray();
+    var pick = all.Where(p => { if (p.File != null) { p.File.Refresh(); p.Written = p.File.LastWriteTimeUtc; } return p.Written > at.AddSeconds(-seconds); }).ToArray();
     if (pick.Length == 0) throw new Exception("nothing recorded yet");
-    string home = pick[pick.Length - 1].DirectoryName, hold = Path.Combine(home, "save-" + local.ToString("yyyyMMdd-HHmmss")), making = Path.Combine(home, "new-" + local.ToString("yyyyMMdd-HHmmss"));
-    Directory.CreateDirectory(making);
-    // Hard links keep the pieces safe from the sweeper without copying anything (only pieces on another drive are copied).
-    foreach (var f in pick) { string to = Path.Combine(making, f.Name); if (!Native.CreateHardLink(to, f.FullName, IntPtr.Zero)) f.CopyTo(to); }
+    var end = pick[pick.Length - 1].File; string home = end != null ? end.DirectoryName : Cfg.Buffer, hold = Path.Combine(home, "save-" + local.ToString("yyyyMMdd-HHmmss")), making = Path.Combine(home, "new-" + local.ToString("yyyyMMdd-HHmmss"));
+    Directory.CreateDirectory(making); Cfg.UseBuffer(home);
+    // Hard links keep the pieces safe from the sweeper without copying anything (only pieces in memory or on another drive are copied).
+    foreach (var p in pick) { string to = Path.Combine(making, p.Name); var f = p.File; if (f == null) Memory.WriteTo(p, to); else if (!Native.CreateHardLink(to, f.FullName, IntPtr.Zero)) f.CopyTo(to); }
     Directory.Move(making, hold); return hold;
   }
 
@@ -674,7 +748,7 @@ class SettingsForm : Form {
   static float GetScale() { using (var g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96f; }
   public static int S(int n) { return (int)(n * K); }
   readonly Recorder rec; readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 50 };
-  readonly Label status, videoHint, clipHint, mbpsText, pcText, micText; readonly Slider mbps, pc, mic; readonly Button dev, pcDev, ptt, save, dir, buf; bool startup; string cant;
+  readonly Label status, videoHint, clipHint, mbpsText, pcText, micText; readonly Slider mbps, pc, mic, length; readonly TextBox lengthBox; readonly Button dev, pcDev, ptt, save, dir, buf; bool startup; string cant;
   Control pttRow; Button waiting; bool armed; int y; long applyAt; float pcLevel, micLevel; int slow;
   List<KeyValuePair<string, string>> mics, outs;
 
@@ -696,6 +770,19 @@ class SettingsForm : Form {
     for (int i = 0; i < names.Length; i++) { int me = i; var b = Add(Flat(names[i]), 150 + i * (w + 6), y, w, 30); b.Click += (s, e) => { pick(me); paint(); Changed(); }; bs.Add(b); }
     paint(); repaint += paint; y += 40; return bs;
   }
+  // Slider stops: 5 s apart up to 2 min, 15 s to 10 min, 30 s to 30 min, 1 min to 1 h, 5 min to 2 h. Anything else can be typed.
+  static readonly int[] Lengths = Stops().ToArray();
+  static IEnumerable<int> Stops() { for (int t = Cfg.MinLength; t <= Cfg.MaxLength; t += t < 120 ? 5 : t < 600 ? 15 : t < 1800 ? 30 : t < 3600 ? 60 : 300) yield return t; }
+  static int Nearest(int t) { int b = 0; for (int i = 1; i < Lengths.Length; i++) if (Math.Abs(Lengths[i] - t) < Math.Abs(Lengths[b] - t)) b = i; return b; }
+  public static string Time(int t) { return t >= 3600 ? t / 3600 + ":" + (t / 60 % 60).ToString("00") + ":" + (t % 60).ToString("00") : t / 60 + ":" + (t % 60).ToString("00"); }
+  // "7:30" and "1:15:00" are times; a plain number is minutes, or seconds with an s after it.
+  public static int ReadTime(string t) {
+    t = t.Trim().ToLowerInvariant(); double v = 0, n; bool secs = t.EndsWith("s"); var ps = t.TrimEnd('s', 'm', ' ').Split(':'); if (ps.Length > 3) return -1;
+    foreach (var p in ps) { if (!double.TryParse(p, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out n) || n > 100000) return -1; v = v * 60 + n; }
+    if (ps.Length == 1 && !secs) v *= 60;
+    return (int)Math.Round(Math.Max(Cfg.MinLength, Math.Min(Cfg.MaxLength, v)));
+  }
+  void TypeLength() { int t = ReadTime(lengthBox.Text); if (t > 0 && t != Cfg.Seconds) { Cfg.Seconds = t; length.Value = Nearest(t); Changed(); } lengthBox.Text = Time(Cfg.Seconds); }
   Action repaint = () => { };
   Slider Slide(string label, int min, int max, int step, int val, out Label text, bool level) {
     Text_(label, 24, y, 120, Dim); var s = Add(new Slider { BackColor = Bg, Min = min, Max = max, Step = step, Level = level ? 0 : -1 }, 144, y - (level ? 2 : 0), 296, level ? 38 : 28); s.Value = val;
@@ -705,7 +792,7 @@ class SettingsForm : Form {
   public SettingsForm(Recorder r) {
     rec = r; Text = "ClipKeeper"; BackColor = Bg; FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; KeyPreview = true; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
     y = 16; Text_("ClipKeeper", 24, y, 120, Color.White, 13f, true); status = Text_("", 146, y + 1, 160, Dim);
-    var clip = Add(Flat("Save clip now"), 330, y, 130, 30); clip.Click += (s, e) => Saver.Save(Cfg.Minutes * 60);
+    var clip = Add(Flat("Save clip now"), 330, y, 130, 30); clip.Click += (s, e) => Saver.Save(Cfg.Seconds);
     var close = Add(Flat("\u2715"), 470, y, 36, 30); close.Click += (s, e) => Shut(); y += 36;
 
     Head("Video");
@@ -722,11 +809,14 @@ class SettingsForm : Form {
     y -= 8; videoHint = Text_("", 150, y, 356, Dim, 8.5f); y += 30;
 
     Head("Clip");
-    int[] ms = { 1, 5, 10, 20, 30 };
-    Choice("Length", new[] { "1 min", "5", "10", "20", "30" }, () => Array.IndexOf(ms, Cfg.Minutes), i => Cfg.Minutes = ms[i]);
+    Label none; length = Slide("Length", 0, Lengths.Length - 1, 1, Nearest(Cfg.Seconds), out none, false); none.Dispose(); y -= 38;
+    lengthBox = Add(new TextBox { BorderStyle = BorderStyle.FixedSingle, BackColor = Panel_, ForeColor = Color.White, Font = new Font("Segoe UI", 9.5f), TextAlign = HorizontalAlignment.Center }, 444, y, 62, 28); y += 40;
+    length.Moved += () => { Cfg.Seconds = Lengths[length.Value]; Changed(); };
+    lengthBox.Leave += (s, e) => TypeLength(); lengthBox.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; TypeLength(); lengthBox.SelectAll(); } };
     Text_("Save key", 24, y, 120, Dim); save = Add(Flat(""), 150, y, 175, 30); save.Click += (s, e) => Wait(save); y += 34;
     y += 6; Text_("Save to", 24, y, 120, Dim); dir = Add(Flat(""), 150, y, 260, 30); dir.TextAlign = ContentAlignment.MiddleLeft; dir.AutoEllipsis = true;
     dir.Click += (s, e) => PickFolder(); var open = Add(Flat("Open"), 416, y, 90, 30); open.Click += (s, e) => { Directory.CreateDirectory(Cfg.Clips); Process.Start("explorer.exe", "\"" + Cfg.Clips + "\""); }; y += 34;
+    y += 6; Choice("Keep buffer in", new[] { "Disk", "Memory (RAM)" }, () => Cfg.Ram, i => Cfg.Ram = i); y -= 6;
     y += 6; Text_("Buffer folder", 24, y, 120, Dim); buf = Add(Flat(""), 150, y, 260, 30); buf.TextAlign = ContentAlignment.MiddleLeft; buf.AutoEllipsis = true;
     buf.Click += (s, e) => {
       var m = new ContextMenuStrip(); m.Items.Add(new ToolStripMenuItem("Inside the clips folder", null, (p, q) => { Cfg.BufferDir = ""; Changed(); }) { Checked = Cfg.BufferDir == "" });
@@ -777,7 +867,7 @@ class SettingsForm : Form {
   public void Toggle() { if (Visible) Shut(); else Open(); }
   public void Open() {
     if (!Visible) {
-      before = Native.GetForegroundWindow(); mics = Sound.Devices(true); outs = Sound.Devices(false); mbps.Value = Cfg.Mbps; pc.Value = Cfg.PcVolume; mic.Value = Cfg.MicVolume; repaint(); Show_();
+      before = Native.GetForegroundWindow(); mics = Sound.Devices(true); outs = Sound.Devices(false); mbps.Value = Cfg.Mbps; length.Value = Nearest(Cfg.Seconds); pc.Value = Cfg.PcVolume; mic.Value = Cfg.MicVolume; repaint(); Show_();
       ThreadPool.QueueUserWorkItem(_ => { bool on = Startup.On; try { BeginInvoke(new Action(() => { if (on != startup) { startup = on; repaint(); } })); } catch { } });   // asking Windows takes a moment
       var b = Screen.PrimaryScreen.WorkingArea; Location = new Point(b.Left + (b.Width - Width) / 2, b.Top + (b.Height - Height) / 2);
     }
@@ -785,7 +875,7 @@ class SettingsForm : Form {
     if (Native.GetForegroundWindow() != Handle) Native.SwitchToThisWindow(Handle, true);   // Windows may refuse the first way when no hotkey message came
     if (Native.GetForegroundWindow() != Handle) Log.Say("the overlay is open but did not get focus; clicking it will");
   }
-  void Shut() { waiting = null; if (applyAt != 0) Apply(); Hide(); if (before != IntPtr.Zero) Native.SetForegroundWindow(before); }   // back to the game
+  void Shut() { waiting = null; TypeLength(); if (applyAt != 0) Apply(); Hide(); if (before != IntPtr.Zero) Native.SetForegroundWindow(before); }   // back to the game
   protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Escape && waiting == null) Shut(); base.OnKeyDown(e); }
   // Asks for a folder and checks it can be written to; null if cancelled or not usable.
   string Ask(string question, string now) {
@@ -814,8 +904,11 @@ class SettingsForm : Form {
     mbpsText.Text = Cfg.Mbps + " Mbps"; pcText.Text = Cfg.PcVolume + "%"; micText.Text = Cfg.MicVolume + "%";
     int good = Math.Max(5, (int)Math.Round(Cfg.Width * (double)Cfg.Height * Cfg.Fps * (Cfg.Encoder == "av1" ? 0.1 : Cfg.Encoder == "hevc" ? 0.12 : 0.18) / 1e6)); mbps.Mark = good; mbps.Invalidate();
     videoHint.Text = cant != null ? cant : !Encoders.Has(Cfg.Encoder) ? "This PC doesn't have that encoder. Pick another." : "About " + good + " Mbps looks good. " + (Cfg.Encoder == "x264" ? "Uses the processor; may slow games." : "Encodes on the NVIDIA card.");
-    double gb = (Cfg.Mbps + 0.2) * Cfg.Minutes * 60 / 8000; string c = Free(Cfg.Clips), f = Free(Cfg.Buffer);
-    clipHint.Text = "Clip and buffer: about " + gb.ToString("0.0") + " GB each. Free: " + (Path.GetPathRoot(Cfg.Clips) == Path.GetPathRoot(Cfg.Buffer) ? c : c + ", buffer " + f) + ".";
+    double gb = Cfg.Size / 1e9; string c = Free(Cfg.Clips), f = Free(Cfg.Buffer);
+    if (!lengthBox.Focused) lengthBox.Text = Time(Cfg.Seconds);
+    clipHint.Text = Cfg.RamOn ? "Uses about " + gb.ToString("0.0") + " GB of " + Math.Round(Memory.Total / 1073741824.0) + " GB memory. Clips drive: " + c + " free."
+      : Cfg.Ram == 1 ? "Too big for memory (" + gb.ToString("0") + " GB, limit " + (Memory.Limit / 1e9).ToString("0") + " GB), so it's on disk."
+      : "Clip and buffer: about " + gb.ToString("0.0") + " GB each. Free: " + (Path.GetPathRoot(Cfg.Clips) == Path.GetPathRoot(Cfg.Buffer) ? c : c + ", buffer " + f) + ".";
     buf.Text = Cfg.BufferDir == "" ? "Inside the clips folder" : Cfg.BufferDir;
     dir.Text = Cfg.Clips;
     if (waiting != save) save.Text = "Alt + " + KeyName(Cfg.SaveKey); if (waiting != ptt) ptt.Text = KeyName(Cfg.PttKey);
@@ -835,7 +928,7 @@ class SettingsForm : Form {
     micLevel = Cfg.Mic == "off" ? 0 : Fall(micLevel, rec.mic, Cfg.MicVolume); mic.Level = micLevel; mic.Invalidate();
     if (++slow % 10 == 0) status.Text = Saver.Waiting > 0 ? "Saving clip " + Math.Max(0, Saver.Percent) + "%" : rec.Paused ? "Paused" : rec.Recording ? "\u25CF Recording" : "Restarting...";
     status.ForeColor = rec.Recording ? Color.FromArgb(70, 200, 120) : Dim;
-    if (applyAt == 0 && Cfg.Setup != applied) { applied = Cfg.Setup; mbps.Value = Cfg.Mbps; repaint(); Show_(); }   // settings.txt was edited
+    if (applyAt == 0 && Cfg.Setup != applied) { applied = Cfg.Setup; mbps.Value = Cfg.Mbps; length.Value = Nearest(Cfg.Seconds); repaint(); Show_(); }   // settings.txt was edited
   }
 }
 
@@ -863,12 +956,12 @@ static class Program {
       while (true) {
         try {
           bool now = Native.Down(0x12) && Native.Down(Cfg.SaveKey);
-          if (now && !was) Saver.Save(Cfg.Minutes * 60);
+          if (now && !was) Saver.Save(Cfg.Seconds);
           was = now;
           bool o = Native.Down(overlayVk); if (o && !wasOverlay && Native.Down(0x12) && overlayKey != null) overlayKey(Environment.TickCount);
           wasOverlay = o;
           if (Native.Down(Cfg.PttKey)) rec.Ptt();
-          if (++n % 60 == 0 && File.Exists(ask)) { double s; double.TryParse(File.ReadAllText(ask), out s); File.Delete(ask); Saver.Save(s > 0 ? s : Cfg.Minutes * 60); }
+          if (++n % 60 == 0 && File.Exists(ask)) { double s; double.TryParse(File.ReadAllText(ask), out s); File.Delete(ask); Saver.Save(s > 0 ? s : Cfg.Seconds); }
           if (n % 60 == 0 && Cfg.EditedOutside()) { string was2 = Cfg.Setup; Thread.Sleep(100); Cfg.Load(); if (Cfg.Setup != was2) rec.Reload = true; Log.Say("settings file reloaded"); }
         } catch (Exception ex) { Log.Say("keys: " + ex.Message); Thread.Sleep(1000); }
         Thread.Sleep(15);
@@ -880,8 +973,8 @@ static class Program {
     var menu = new ContextMenuStrip(); var tray = new NotifyIcon { Icon = yellow, Text = "ClipKeeper", Visible = true, ContextMenuStrip = menu };
     var win = new SettingsForm(rec); var pill = new Pill(); Action open = win.Open;
     menu.Items.Add("Settings (Alt+" + SettingsForm.KeyName(Cfg.OverlayKey) + ")", null, (s, e) => open()); tray.DoubleClick += (s, e) => open();
-    var saveItem = menu.Items.Add("", null, (s, e) => Saver.Save(Cfg.Minutes * 60));
-    menu.Opening += (s, e) => saveItem.Text = "Save the last " + Cfg.Minutes + " min (Alt+" + SettingsForm.KeyName(Cfg.SaveKey) + ")";
+    var saveItem = menu.Items.Add("", null, (s, e) => Saver.Save(Cfg.Seconds));
+    menu.Opening += (s, e) => saveItem.Text = "Save the last " + SettingsForm.Time(Cfg.Seconds) + " (Alt+" + SettingsForm.KeyName(Cfg.SaveKey) + ")";
     menu.Items.Add("Open clips folder", null, (s, e) => Process.Start("explorer.exe", "\"" + Cfg.Clips + "\""));
     menu.Items.Add(new ToolStripSeparator());
     var pause = new ToolStripMenuItem("Pause recording"); pause.Click += (s, e) => { rec.Paused = !rec.Paused; pause.Checked = rec.Paused; }; menu.Items.Add(pause);
