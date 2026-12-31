@@ -25,6 +25,8 @@ static class Native {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool altTab);
+  [DllImport("user32.dll")] public static extern int GetMessageTime();
   [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint a);
   // Our own windows show on screen but not in recordings.
   public static void HideFromCapture(IntPtr h) { SetWindowDisplayAffinity(h, 0x11); }
@@ -498,13 +500,19 @@ class Heartbeat : Form {
   protected override CreateParams CreateParams { get { var c = base.CreateParams; c.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x8 | 0x8000000; c.Style = unchecked((int)0x80000000); return c; } }
   protected override void OnFormClosing(FormClosingEventArgs e) { e.Cancel = e.CloseReason == CloseReason.UserClosing; }   // only Windows shutting down may close it
   public Action Hotkey = () => { };
-  // RegisterHotKey (not key polling) so Windows lets the overlay take focus from a fullscreen game.
+  // Two ways to notice the key, because a game can block registered hotkeys while it has focus: the
+  // registered hotkey, and the key thread reading the keys directly. One press often arrives both ways.
+  int lastAt; bool lastPolled, any;
+  public void Press(bool polled, int at) {   // at = when the key went down, in Environment.TickCount time
+    if (any && polled != lastPolled && Math.Abs(unchecked(at - lastAt)) < 300) return;   // the same press, seen the other way
+    any = true; lastPolled = polled; lastAt = at; Log.Say("overlay key (" + (polled ? "read directly" : "hotkey") + ")"); Hotkey();
+  }
   public void Listen(int vk) {
     bool ok = true; uint[] mods = { 1, 1 | 4, 1 | 2 };      // Alt, and Alt with Shift or Ctrl also held
     for (int i = 0; i < mods.Length; i++) ok &= Native.RegisterHotKey(Handle, i + 1, mods[i] | 0x4000, (uint)vk);
     Log.Say("Alt+" + SettingsForm.KeyName(vk) + (ok ? " opens the overlay" : " is taken by another program; use the tray dot"));
   }
-  protected override void WndProc(ref Message m) { if (m.Msg == 0x312) Hotkey(); base.WndProc(ref m); }
+  protected override void WndProc(ref Message m) { if (m.Msg == 0x312) Press(false, Native.GetMessageTime()); base.WndProc(ref m); }
   public void Beat(bool on) {
     if (!on) { if (Visible) Hide(); return; }
     var b = Screen.PrimaryScreen.Bounds;
@@ -668,6 +676,8 @@ class SettingsForm : Form {
       var b = Screen.PrimaryScreen.WorkingArea; Location = new Point(b.Left + (b.Width - Width) / 2, b.Top + (b.Height - Height) / 2);
     }
     Show(); Activate(); Native.SetForegroundWindow(Handle);
+    if (Native.GetForegroundWindow() != Handle) Native.SwitchToThisWindow(Handle, true);   // Windows may refuse the first way when no hotkey message came
+    if (Native.GetForegroundWindow() != Handle) Log.Say("the overlay is open but did not get focus; clicking it will");
   }
   void Shut() { waiting = null; if (applyAt != 0) Apply(); Hide(); if (before != IntPtr.Zero) Native.SetForegroundWindow(before); }   // back to the game
   protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Escape && waiting == null) Shut(); base.OnKeyDown(e); }
@@ -732,13 +742,16 @@ static class Program {
     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
     Cfg.Load(); Log.Say("ClipKeeper started");
     var rec = new Recorder();
+    Action<int> overlayKey = null; int overlayVk = Cfg.OverlayKey;
     var keys = new Thread(() => {
-      bool was = false; int n = 0; string ask = Path.Combine(Cfg.Dir, "save.now");
+      bool was = false, wasOverlay = true; int n = 0; string ask = Path.Combine(Cfg.Dir, "save.now");
       while (true) {
         try {
           bool now = Native.Down(0x12) && Native.Down(Cfg.SaveKey);
           if (now && !was) Saver.Save(Cfg.Minutes * 60);
           was = now;
+          bool o = Native.Down(overlayVk); if (o && !wasOverlay && Native.Down(0x12) && overlayKey != null) overlayKey(Environment.TickCount);
+          wasOverlay = o;
           if (Native.Down(Cfg.PttKey)) rec.Ptt();
           if (++n % 60 == 0 && File.Exists(ask)) { double s; double.TryParse(File.ReadAllText(ask), out s); File.Delete(ask); Saver.Save(s > 0 ? s : Cfg.Minutes * 60); }
           if (n % 60 == 0 && Cfg.EditedOutside()) { string was2 = Cfg.Format; Thread.Sleep(100); Cfg.Load(); if (Cfg.Format != was2) rec.Reload = true; Log.Say("settings file reloaded"); }
@@ -760,7 +773,7 @@ static class Program {
     menu.Items.Add("Open log", null, (s, e) => Process.Start("notepad.exe", "\"" + Log.File + "\""));
     var ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
     Saver.Tell = (s, bad) => ui.Post(_ => pill.Say(s, bad), null);
-    string openAsk = Path.Combine(Cfg.Dir, "open.now"); var hb = new Heartbeat { Hotkey = win.Toggle }; hb.Listen(Cfg.OverlayKey); var t = new System.Windows.Forms.Timer { Interval = 250 };
+    string openAsk = Path.Combine(Cfg.Dir, "open.now"); var hb = new Heartbeat { Hotkey = win.Toggle }; hb.Listen(overlayVk); overlayKey = at => ui.Post(_ => hb.Press(true, at), null); var t = new System.Windows.Forms.Timer { Interval = 250 };
     t.Tick += (s, e) => {
       if (File.Exists(openAsk)) { try { File.Delete(openAsk); } catch { } open(); }
       hb.Beat(!rec.Paused && (rec.Stalled || !Screen_.Fullscreen()));
