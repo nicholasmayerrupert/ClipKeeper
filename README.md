@@ -33,6 +33,7 @@ This builds the app with the C# compiler that ships with Windows, installs it to
 - Drag the length slider, or type an exact time next to it: `7:30`, `12` (minutes) or `45s`. Clips can come out up to about 2 seconds longer.
 - Keeping the buffer in memory means nothing is written to disk until you save. It's lost if ClipKeeper or the PC stops. It may use up to half of the PC's memory; a longer buffer goes to disk instead.
 - "Start with PC" also starts ClipKeeper again within a minute if it ever stops. Off turns off both.
+- While Windows is locked or the display is off there is nothing to record, so ClipKeeper waits and carries on when you are back.
 - By default the microphone is recorded only while you hold `` ` ``.
 
 ## Files

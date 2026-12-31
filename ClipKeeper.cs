@@ -365,9 +365,31 @@ class Sound {
   }
 }
 
+// Is there a picture to record at all? Not while Windows is locked or the display is off.
+static class Away {
+  [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint Size, Time; }
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput i);
+  [DllImport("wtsapi32.dll")] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int cls, out IntPtr buf, out int len);
+  [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+  [DllImport("user32.dll")] static extern IntPtr RegisterPowerSettingNotification(IntPtr h, ref Guid g, int flags);
+  static Guid display = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47");
+  public static volatile bool DisplayOff;
+  public static void Listen(IntPtr h) { RegisterPowerSettingNotification(h, ref display, 0); }     // Windows also sends the current state right away
+  public static void Power(Message m) {      // WM_POWERBROADCAST: a guid, a length and the state (0 off, 1 on, 2 dimmed)
+    if (m.WParam.ToInt64() == 0x8013 && (Guid)Marshal.PtrToStructure(m.LParam, typeof(Guid)) == display) DisplayOff = Marshal.ReadInt32(m.LParam, 20) == 0;
+  }
+  public static bool Locked { get {
+    IntPtr b; int n; if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, 25, out b, out n)) return false;     // 25 = WTSSessionInfoEx
+    try { return n >= 20 && Marshal.ReadInt32(b, 0) == 1 && Marshal.ReadInt32(b, 16) == 0; } finally { WTSFreeMemory(b); }
+  } }
+  public static uint InputAt { get { var i = new LastInput { Size = 8 }; GetLastInputInfo(ref i); return i.Time; } }
+  public static bool Now { get { return DisplayOff || Locked; } }
+  public static string Describe() { return (Locked ? "locked" : "not locked") + ", display " + (DisplayOff ? "off" : "on") + ", last input " + unchecked((uint)Environment.TickCount - InputAt) / 1000 + " s ago"; }
+}
+
 class Recorder {
   public readonly Sound speakers, mic;
-  public volatile bool Paused, Recording, Stalled, Reload;
+  public volatile bool Paused, Recording, Stalled, Reload, Waiting;
   public long DownSince = Clock.Now100();
   long pttUntil;
   long frames, frameAt;
@@ -390,10 +412,25 @@ class Recorder {
       Recording = false; DownSince = Clock.Now100();
       if (Paused) { Log.Say("paused"); continue; }
       if (why.StartsWith("settings changed")) { quick = 0; Log.Say("settings changed to " + Cfg.Setup + "; restarting"); continue; }
+      if (why.StartsWith("no new frames")) {
+        if (Away.Now) { quick = 0; Wait(); continue; }
+        why += " (" + Away.Describe() + ")";
+      }
       quick = sw.Elapsed.TotalSeconds < 20 ? quick + 1 : 0;
       if (quick < 10 || quick % 20 == 0) Log.Say("recording stopped: " + why + "; restarting" + (quick > 1 ? " (quick failure " + quick + ")" : ""));
       Thread.Sleep(quick == 0 ? 100 : Math.Min(quick, 10) * 500);
     }
+  }
+
+  // Nothing to record: wait for the screen to come back. In case we are wrong about that, any key or
+  // mouse input ends the wait, and so does a minute going by.
+  bool quiet;
+  void Wait() {
+    if (!quiet) Log.Say("waiting for the screen (" + Away.Describe() + ")"); quiet = true;
+    uint input = Away.InputAt; var sw = Stopwatch.StartNew(); Waiting = true;
+    while (Away.Now && Away.InputAt == input && sw.Elapsed.TotalSeconds < 60 && !Paused) Thread.Sleep(200);
+    if (!Away.Now) quiet = false;
+    DownSince = Clock.Now100(); Waiting = false;
   }
 
   static IntPtr Monitor() { return Native.MonitorFromPoint(new Native.POINT(), 1); }
@@ -463,7 +500,7 @@ class Recorder {
       while (why == null) {
         if (p.WaitForExit(250)) { why = "ffmpeg exited (" + p.ExitCode + ")"; break; }
         double idle = (Clock.Now100() - Interlocked.Read(ref frameAt)) / 1e7;
-        if (frames > 0 && !told) { told = Recording = true; Log.Say("recording" + (dda ? " (fallback capture)" : "") + ", started in " + age.ElapsedMilliseconds + " ms"); }
+        if (frames > 0 && !told) { told = Recording = true; if (!quiet) Log.Say("recording" + (dda ? " (fallback capture)" : "") + ", started in " + age.ElapsedMilliseconds + " ms"); }
         Stalled = idle > 2;
         if (Paused) why = "paused";
         else if (Reload) why = "settings changed";
@@ -668,11 +705,11 @@ class Heartbeat : Form {
     any = true; lastPolled = polled; lastAt = at; Log.Say("overlay key (" + (polled ? "read directly" : "hotkey") + ")"); Hotkey();
   }
   public void Listen(int vk) {
-    bool ok = true; uint[] mods = { 1, 1 | 4, 1 | 2 };      // Alt, and Alt with Shift or Ctrl also held
+    Away.Listen(Handle); bool ok = true; uint[] mods = { 1, 1 | 4, 1 | 2 };      // Alt, and Alt with Shift or Ctrl also held
     for (int i = 0; i < mods.Length; i++) ok &= Native.RegisterHotKey(Handle, i + 1, mods[i] | 0x4000, (uint)vk);
     Log.Say("Alt+" + SettingsForm.KeyName(vk) + (ok ? " opens the overlay" : " is taken by another program; use the tray dot"));
   }
-  protected override void WndProc(ref Message m) { if (m.Msg == 0x312) Press(false, Native.GetMessageTime()); base.WndProc(ref m); }
+  protected override void WndProc(ref Message m) { if (m.Msg == 0x312) Press(false, Native.GetMessageTime()); if (m.Msg == 0x218) Away.Power(m); base.WndProc(ref m); }
   public void Beat(bool on) {
     if (!on) { if (Visible) Hide(); return; }
     var b = Screen.PrimaryScreen.Bounds;
@@ -987,7 +1024,7 @@ static class Program {
       hb.Beat(!rec.Paused && (rec.Stalled || !Screen_.Fullscreen()));
       var ic = rec.Paused ? grey : rec.Recording ? green : yellow;
       if (tray.Icon != ic) { tray.Icon = ic; tray.Text = "ClipKeeper: " + (rec.Paused ? "paused" : rec.Recording ? "recording, Alt+" + SettingsForm.KeyName(Cfg.SaveKey) + " saves" : "restarting"); }
-      pill.Status(rec.Recording, rec.Paused, !rec.Recording && !rec.Paused && Clock.Now100() - rec.DownSince > 80000000);
+      pill.Status(rec.Recording, rec.Paused, !rec.Recording && !rec.Paused && !rec.Waiting && Clock.Now100() - rec.DownSince > 80000000);
     };
     Saver.Resume(); t.Start(); Application.Run(); GC.KeepAlive(mutex);
   }
