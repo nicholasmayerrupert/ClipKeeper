@@ -73,7 +73,7 @@ static class Log {
 static class Cfg {
   public static string Dir = AppDomain.CurrentDomain.BaseDirectory;
   public static string Clips = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ClipKeeper"), Mic = "ptt", MicDevice = "", PcDevice = "", Encoder = "h264", BufferDir = "";
-  // Lines (as in 1080p) to record each screen at, by its id; 0 = off. A screen not in here gets Height, or its full size if that is 0.
+  // Lines (the short side in pixels) to record each screen at, by its id; 0 = off. A screen not in here gets Height, or its full size if that is 0.
   static Dictionary<string, int> heights = new Dictionary<string, int>();
   public static int HeightOf(string id) { int h; return heights.TryGetValue(id, out h) ? h : Height > 0 ? Height : Full; }
   public const int Full = 10000;      // more than any screen has
@@ -137,7 +137,7 @@ static class Cfg {
   public static void Save() {
     lock (bl) try {
       File.WriteAllText(F, string.Format("# ClipKeeper settings; edits apply within a second or two. mic = ptt, on or off. encoder = h264, hevc, av1 (all NVIDIA) or x264 (software). dot = 1 (dot and messages), 0 (messages only) or 2 (nothing on screen). Volumes are percent.\r\n" +
-        "# buffer is empty to keep it inside the clips folder. usedbuffers is kept by the app. screens holds the lines (as in 1080p) each screen is recorded at, 0 = off; height is for screens not listed, 0 = full size. quality is percent. ram = 1 keeps the buffer in memory. seconds = clip length.\r\n" +
+        "# buffer is empty to keep it inside the clips folder. usedbuffers is kept by the app. screens holds the short side in pixels each screen is recorded at, 0 = off; height is for screens not listed, 0 = full size. quality is percent. ram = 1 keeps the buffer in memory. seconds = clip length.\r\n" +
         "# Keys are Windows key codes (121 = F10, 192 = `); saving is Alt + savekey. The overlay is Alt + overlaykey (read at start). micdevice and pcdevice are empty for the Windows default.\r\n" +
         "clips={0}\r\nbuffer={12}\r\nram={18}\r\nseconds={1}\r\nquality={2}\r\nfps={3}\r\nscreens={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\nencoder={16}\r\nusedbuffers={17}\r\n",
         Clips, Seconds, Quality, Fps, Heights, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, BufferDir, OverlayKey, Dot, PcDevice, Encoder, string.Join("|", buffers), Ram));
@@ -159,12 +159,20 @@ class Mon {
   public string Key { get { return Handle + Label; } }
   public bool On { get { return Cfg.HeightOf(Id) > 0; } }
   public int Full { get { return Math.Min(Box.Width, Box.Height); } }      // the short side, so a screen standing upright counts the same as one lying down
-  public int Lines { get { int h = Cfg.HeightOf(Id); return h > 0 ? Math.Min(h, Full) : Full; } }
+  // The sizes on offer, by their short side: full size, and smaller ones in this screen's own shape that
+  // just cover the usual 16:9 sizes. So 1920x1080 on a 16:9 screen, 1920x1200 on a 16:10 one.
+  public int[] Choices { get {
+    double w = Math.Max(Box.Width, Box.Height), h = Full;
+    return new[] { 720, 1080, 1440, 2160 }.Select(x => Math.Max(x * 16 / 9 / w, x / h)).Where(k => k < 0.9).Select(k => (int)Math.Round(h * k / 2) * 2).Concat(new[] { Full }).ToArray();
+  } }
+  public int Lines { get { int h = Cfg.HeightOf(Id); return h > 0 ? Choices.OrderBy(c => Math.Abs(c - h)).First() : Full; } }      // the nearest one on offer
+  static Size Scaled(Rectangle b, double k) { return new Size((int)Math.Round(b.Width * k / 2) * 2, (int)Math.Round(b.Height * k / 2) * 2); }
+  public Size At(int lines) { return Scaled(Box, lines / (double)Full); }
   public string Title { get { return char.ToUpper(Label[0]) + Label.Substring(1).Replace("2", " 2").Replace("3", " 3").Replace("4", " 4"); } }
   // The size to record at: the chosen lines in the screen's own shape, within what the encoder can do.
   double Most { get { return (Cfg.Encoder == "h264" ? 4096.0 : 8192.0) / Math.Max(Box.Width, Box.Height); } }
   public bool Shrunk { get { return Lines / (double)Full > Most; } }
-  public Size Video { get { double k = Math.Min(Lines / (double)Full, Most); return new Size((int)Math.Round(Box.Width * k / 2) * 2, (int)Math.Round(Box.Height * k / 2) * 2); } }
+  public Size Video { get { return Scaled(Box, Math.Min(Lines / (double)Full, Most)); } }
 }
 
 static class Screens {
@@ -947,10 +955,10 @@ class SettingsForm : Form {
       screensNow = now; foreach (var c in screens) c.Dispose(); screens.Clear(); lightScreens = () => { };
       int was = left; left = 0; var keep = below; below = null;
       for (int i = 0; i < all.Length; i++) {
-        var m = all[i]; int yy = screensY + i * 40; var hs = new[] { 720, 1080, 1440, 2160 }.Where(h => h < m.Full).Concat(new[] { m.Full, m.Lines }).Distinct().OrderBy(h => h).ToList(); hs.Insert(0, 0);
-        screens.Add(Text_(m.Title + " " + m.Box.Width + "\u00D7" + m.Box.Height, 24, yy, 126, Dim, 9f)); int w = (356 - (hs.Count - 1) * 6) / hs.Count;
-        for (int j = 0; j < hs.Count; j++) {
-          int h = hs[j]; var b = Add(Flat(h == 0 ? "Off" : h + "p"), 150 + j * (w + 6), yy, w, 30); screens.Add(b);
+        var m = all[i]; int yy = screensY + i * 40; var hs = new[] { 0 }.Concat(m.Choices).ToArray();
+        screens.Add(Text_(m.Title, 24, yy, 126, Dim)); int w = (356 - 44 - (hs.Length - 1) * 6) / (hs.Length - 1);
+        for (int j = 0; j < hs.Length; j++) {
+          int h = hs[j]; var z = m.At(h); var b = Add(Flat(h == 0 ? "Off" : z.Width + "\u00D7" + z.Height), h == 0 ? 150 : 200 + (j - 1) * (w + 6), yy, h == 0 ? 44 : w, 30); b.Font = new Font("Segoe UI", hs.Length > 5 ? 7f : hs.Length > 4 ? 8.25f : 9f); screens.Add(b);
           b.Click += (s, e) => {
             var on = Screens.On(); cant = h == 0 && on.Length == 1 && on[0].Id == m.Id ? "At least one screen has to stay on." : null;
             if (cant == null) Cfg.SetHeight(m.Id, h); Changed();
