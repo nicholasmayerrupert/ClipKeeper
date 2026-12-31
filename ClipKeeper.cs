@@ -73,8 +73,13 @@ static class Log {
 static class Cfg {
   public static string Dir = AppDomain.CurrentDomain.BaseDirectory;
   public static string Clips = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "ClipKeeper"), Mic = "ptt", MicDevice = "", PcDevice = "", Encoder = "h264", BufferDir = "";
-  public static string[] Off = new string[0];      // screens not to record; any other screen is
-  public static int Seconds = 1200, Ram = 0, Mbps = 40, Fps = 60, Height = 1440, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, Dot = 1, PcVolume = 100, MicVolume = 100;
+  // Lines (as in 1080p) to record each screen at, by its id; 0 = off. A screen not in here gets Height, or its full size if that is 0.
+  static Dictionary<string, int> heights = new Dictionary<string, int>();
+  public static int HeightOf(string id) { int h; return heights.TryGetValue(id, out h) ? h : Height > 0 ? Height : Full; }
+  public const int Full = 10000;      // more than any screen has
+  public static void SetHeight(string id, int h) { var n = new Dictionary<string, int>(heights); n[id] = h; heights = n; }     // a new copy, because other threads read it
+  static string Heights { get { return string.Join("|", heights.Select(x => x.Key + "=" + x.Value).ToArray()); } }
+  public static int Seconds = 1200, Ram = 0, Quality = 100, Fps = 60, Height = 0, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, Dot = 1, PcVolume = 100, MicVolume = 100;
   static string F { get { return Path.Combine(Dir, "settings.txt"); } }
   static DateTime seen;
   static string ffmpeg;
@@ -93,25 +98,38 @@ static class Cfg {
   public static void UseBuffer(string d) { lock (bl) { if (buffers.Any(b => Same(b, d))) return; buffers = buffers.Concat(new[] { d }).ToArray(); } Save(); }
   public static void DropBuffer(string d) { lock (bl) buffers = buffers.Where(b => !Same(b, d)).ToArray(); Save(); }
   // Pieces can only be joined with others recorded in the same format, so it goes in their names.
-  public static string Format(Size z) { return z.Width + "x" + z.Height + "x" + Fps + "x" + Mbps + (Encoder == "h264" ? "" : "x" + Encoder); }
-  public static string Setup { get { return Height + "p" + Fps + ", " + Mbps + " Mbps " + Encoder + ", in " + (RamOn ? "memory" : Buffer); } }   // a change here restarts ffmpeg
+  public static string Format(Size z) { return z.Width + "x" + z.Height + "x" + Fps + "x" + Rate(z) + (Encoder == "h264" ? "" : "x" + Encoder); }
+  public static string Place { get { return RamOn ? "memory" : Buffer; } }
+  public static string Setup { get { return Fps + " " + Quality + " " + Encoder + " " + Height + " " + Heights + " " + Place; } }   // a change here restarts the ffmpegs it matters to
+  // Mbps for a picture of this size: what looks good with this encoder, times the chosen quality.
+  static double Good(Size z) { return z.Width * (double)z.Height * Fps * (Encoder == "av1" ? 0.1 : Encoder == "hevc" ? 0.12 : 0.18) / 1e6; }
+  public static int Rate(Size z) { return In((int)Math.Round(Good(z) * Quality / 100), 2, 400); }
   public const int MinLength = 10, MaxLength = 7200;
   // Expected size of the buffer, and whether it is kept in memory: only if it fits in half of it.
-  public static double Size { get { return (Mbps + 0.2) * 125000 * Seconds * Screens.Count; } }
+  public static double Size { get { return Screens.Recorded().Sum(m => Rate(m.Video) + 0.2) * 125000 * Seconds; } }
   public static bool RamOn { get { return Ram == 1 && Size <= Memory.Limit; } }
   static int In(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
   public static void Load() {
+    int mbps = 0; bool quality = false;
     if (File.Exists(F)) foreach (var l in File.ReadAllLines(F)) {
       int i = l.IndexOf('='); if (i < 1 || l.StartsWith("#")) continue;
       string k = l.Substring(0, i).Trim(), v = l.Substring(i + 1).Trim(); int n;
-      if (k == "clips" && v != "") Clips = v; else if (k == "buffer") BufferDir = v; else if (k == "screensoff") Off = v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries); else if (k == "encoder" && (v == "h264" || v == "hevc" || v == "av1" || v == "x264")) Encoder = v;
+      if (k == "clips" && v != "") Clips = v; else if (k == "buffer") BufferDir = v; else if (k == "screensoff") foreach (var x in v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries)) SetHeight(x, 0);      // from version 1.2.0
+      else if (k == "screens") {
+        var d = new Dictionary<string, int>(); int h, at;
+        foreach (var x in v.Split('|')) if ((at = x.LastIndexOf('=')) > 0 && int.TryParse(x.Substring(at + 1), out h)) d[x.Substring(0, at)] = h <= 0 ? 0 : In(h, 240, Full); heights = d;
+      }
+      else if (k == "encoder" && (v == "h264" || v == "hevc" || v == "av1" || v == "x264")) Encoder = v;
       else if (k == "usedbuffers") { lock (bl) if (buffers.Length == 0) buffers = v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries); }
       else if (k == "mic" && (v == "ptt" || v == "on" || v == "off")) Mic = v; else if (k == "micdevice") MicDevice = v; else if (k == "pcdevice") PcDevice = v;
       else if (int.TryParse(v, out n)) {
-        if (k == "seconds") Seconds = In(n, MinLength, MaxLength); else if (k == "minutes") Seconds = In(n, 1, 120) * 60; else if (k == "ram") Ram = n == 0 ? 0 : 1; else if (k == "mbps") Mbps = In(n, 2, 200); else if (k == "fps") Fps = n <= 30 ? 30 : 60;
-        else if (k == "height") Height = In(n, 240, 4320) & ~1;
+        if (k == "seconds") Seconds = In(n, MinLength, MaxLength); else if (k == "minutes") Seconds = In(n, 1, 120) * 60; else if (k == "ram") Ram = n == 0 ? 0 : 1; else if (k == "quality") { Quality = In(n, 25, 300); quality = true; } else if (k == "mbps") mbps = In(n, 2, 200); else if (k == "fps") Fps = n <= 30 ? 30 : 60;
+        else if (k == "height") Height = n <= 0 ? 0 : In(n, 240, Full);
         else if (k == "pttkey") PttKey = In(n, 1, 254); else if (k == "savekey") SaveKey = In(n, 1, 254); else if (k == "dot") Dot = In(n, 0, 2); else if (k == "overlaykey") OverlayKey = In(n, 1, 254);
         else if (k == "pcvolume") PcVolume = In(n, 0, 400); else if (k == "micvolume") MicVolume = In(n, 0, 400); }
+    }
+    if (!quality) {      // settings from before version 1.3.0, when 1440 was the highest choice
+      int h = Height > 0 ? Height : 1440; if (mbps > 0) Quality = In((int)Math.Round(mbps / Good(new Size(h * 16 / 9, h)) * 20) * 5, 25, 300); if (Height >= 1440) Height = 0;
     }
     if (BufferDir != "" && (!Path.IsPathRooted(BufferDir) || Same(BufferDir, Path.Combine(Clips, "buffer")))) BufferDir = "";
     Save();
@@ -119,10 +137,10 @@ static class Cfg {
   public static void Save() {
     lock (bl) try {
       File.WriteAllText(F, string.Format("# ClipKeeper settings; edits apply within a second or two. mic = ptt, on or off. encoder = h264, hevc, av1 (all NVIDIA) or x264 (software). dot = 1 (dot and messages), 0 (messages only) or 2 (nothing on screen). Volumes are percent.\r\n" +
-        "# buffer is empty to keep it inside the clips folder. usedbuffers is kept by the app. screensoff lists the screens not to record (use the overlay). ram = 1 keeps the buffer in memory. seconds = clip length.\r\n" +
+        "# buffer is empty to keep it inside the clips folder. usedbuffers is kept by the app. screens holds the lines (as in 1080p) each screen is recorded at, 0 = off; height is for screens not listed, 0 = full size. quality is percent. ram = 1 keeps the buffer in memory. seconds = clip length.\r\n" +
         "# Keys are Windows key codes (121 = F10, 192 = `); saving is Alt + savekey. The overlay is Alt + overlaykey (read at start). micdevice and pcdevice are empty for the Windows default.\r\n" +
-        "clips={0}\r\nbuffer={12}\r\nram={18}\r\nseconds={1}\r\nmbps={2}\r\nfps={3}\r\nscreensoff={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\nencoder={16}\r\nusedbuffers={17}\r\n",
-        Clips, Seconds, Mbps, Fps, string.Join("|", Off), Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, BufferDir, OverlayKey, Dot, PcDevice, Encoder, string.Join("|", buffers), Ram));
+        "clips={0}\r\nbuffer={12}\r\nram={18}\r\nseconds={1}\r\nquality={2}\r\nfps={3}\r\nscreens={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\nencoder={16}\r\nusedbuffers={17}\r\n",
+        Clips, Seconds, Quality, Fps, Heights, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, BufferDir, OverlayKey, Dot, PcDevice, Encoder, string.Join("|", buffers), Ram));
       seen = File.GetLastWriteTimeUtc(F);
     } catch (Exception ex) { Log.Say("settings not saved: " + ex.Message); }
   }
@@ -139,11 +157,14 @@ class RealPixels : IDisposable {
 class Mon {
   public IntPtr Handle; public Rectangle Box; public bool Main; public int Index; public string Id, Label;      // Label: main, left, right, above, below, left2...
   public string Key { get { return Handle + Label; } }
-  public bool On { get { return !Cfg.Off.Contains(Id); } }
-  // The size to record at: the chosen height in the screen's own shape, within what the encoder can do.
-  public Size Video { get {
-    double h = Cfg.Height, w = h * Box.Width / Box.Height, max = Cfg.Encoder == "h264" ? 4096 : 8192, k = Math.Min(1, max / w); return new Size((int)Math.Round(w * k / 2) * 2, (int)Math.Round(h * k / 2) * 2);
-  } }
+  public bool On { get { return Cfg.HeightOf(Id) > 0; } }
+  public int Full { get { return Math.Min(Box.Width, Box.Height); } }      // the short side, so a screen standing upright counts the same as one lying down
+  public int Lines { get { int h = Cfg.HeightOf(Id); return h > 0 ? Math.Min(h, Full) : Full; } }
+  public string Title { get { return char.ToUpper(Label[0]) + Label.Substring(1).Replace("2", " 2").Replace("3", " 3").Replace("4", " 4"); } }
+  // The size to record at: the chosen lines in the screen's own shape, within what the encoder can do.
+  double Most { get { return (Cfg.Encoder == "h264" ? 4096.0 : 8192.0) / Math.Max(Box.Width, Box.Height); } }
+  public bool Shrunk { get { return Lines / (double)Full > Most; } }
+  public Size Video { get { double k = Math.Min(Lines / (double)Full, Most); return new Size((int)Math.Round(Box.Width * k / 2) * 2, (int)Math.Round(Box.Height * k / 2) * 2); } }
 }
 
 static class Screens {
@@ -153,8 +174,7 @@ static class Screens {
   [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, Each f, IntPtr x);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr m, ref Info i);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevicesW(string device, int n, ref Display d, int flags);
-  static readonly object l = new object(); static string seen; static Mon[] all = new Mon[0];
-  public static volatile int Count = 1;        // how many are being recorded
+  static readonly object l = new object(); static string seen; static volatile Mon[] all = new Mon[0];
 
   // Every screen, from left to right.
   public static Mon[] All() {
@@ -176,10 +196,9 @@ static class Screens {
     }
   }
   // The ones to record. If all of those are unplugged, the main one.
-  public static Mon[] On() {
-    var a = All(); var on = a.Where(m => m.On).ToArray(); if (on.Length == 0) on = a.Where(m => m.Main).ToArray();
-    if (on.Length > 0) Count = on.Length; return on;
-  }
+  static Mon[] Pick(Mon[] a) { var on = a.Where(m => m.On).ToArray(); return on.Length > 0 ? on : a.Where(m => m.Main).ToArray(); }
+  public static Mon[] On() { return Pick(All()); }
+  public static Mon[] Recorded() { return Pick(all.Length > 0 ? all : All()); }      // the same without asking Windows again
   // Does the front window cover this whole screen? Checks only its size, not what it is.
   public static bool Fullscreen(Rectangle b) {
     using (new RealPixels()) {
@@ -495,7 +514,7 @@ class Recorder {
   }
   public void Ptt() { Interlocked.Exchange(ref pttUntil, Clock.Now100() + 2500000); }
   public bool Recording { get { var c = cams; return c.Length > 0 && c.All(x => x.Recording); } }
-  public bool Reload { get { return cams.Any(x => x.Reload); } set { foreach (var c in cams) c.Reload = value; } }
+  public bool Reload { get { return cams.Any(x => x.Reload); } set { foreach (var c in cams) c.Reload = value && c.Outdated; } }
   // The screen that should be recording but hasn't been for a while, if any.
   public Cam Down { get { return Paused ? null : cams.FirstOrDefault(c => !c.Recording && !c.Waiting && Clock.Now100() - c.DownSince > 80000000); } }
 
@@ -541,6 +560,8 @@ class Cam {
   public volatile Mon Mon; public volatile bool Recording, Stalled, Reload, Waiting, Stop;
   public long DownSince = Clock.Now100();
   readonly Recorder rec; readonly Mixer sound; long frames, frameAt;
+  string running = ""; string Want { get { return Cfg.Format(Mon.Video) + " in " + Cfg.Place; } }
+  public bool Outdated { get { return Want != running; } }      // are the settings different from what this screen is being recorded with?
   bool Paused { get { return rec.Paused; } }
   public Cam(Recorder r, Mixer m, Mon mon) { rec = r; sound = m; Mon = mon; new Thread(Loop) { IsBackground = true }.Start(); }
   void Say(string t) { Log.Say(Mon.Label + " screen: " + t); }
@@ -554,7 +575,7 @@ class Cam {
       try { why = Run(quick >= 3 && quick % 2 == 1); } catch (Exception ex) { why = ex.Message; }
       Recording = false; DownSince = Clock.Now100(); if (Stop) return;
       if (Paused) { Say("paused"); continue; }
-      if (why.StartsWith("settings changed")) { quick = 0; Say("settings changed to " + Cfg.Setup + "; restarting"); continue; }
+      if (why.StartsWith("settings changed")) { quick = 0; Say("settings changed to " + Want + "; restarting"); continue; }
       if (why.StartsWith("no new frames")) {
         if (Away.Now) { quick = 0; Wait(); continue; }
         why += " (" + Away.Describe() + ")";
@@ -579,8 +600,8 @@ class Cam {
   string Run(bool dda) {
     bool ram = Cfg.RamOn; string buffer = ram ? Cfg.Dir : Cfg.Buffer; if (!ram) { Directory.CreateDirectory(buffer); Cfg.UseBuffer(buffer); }
     string run = DateTime.UtcNow.ToString("yyyyMMddHHmmssff", CultureInfo.InvariantCulture);
-    Reload = false; var mon = Mon; var z = mon.Video; string format = Cfg.Format(z) + (mon.Main ? "" : "-" + mon.Label), enc = Cfg.Encoder;
-    int fps = Cfg.Fps, mbps = Cfg.Mbps, w = z.Width, h = z.Height;
+    Reload = false; running = Want; var mon = Mon; var z = mon.Video; string format = Cfg.Format(z) + (mon.Main ? "" : "-" + mon.Label), enc = Cfg.Encoder;
+    int fps = Cfg.Fps, mbps = Cfg.Rate(z), w = z.Width, h = z.Height;
     long ft; Native.GetSystemTimePreciseAsFileTime(out ft); long start = Clock.Now100();
     long unixUs = (ft - 116444736000000000L) / 10;
     // Pieces are cut on even seconds of the PC's clock, so the videos of all screens start together.
@@ -894,7 +915,7 @@ class SettingsForm : Form {
   static float GetScale() { using (var g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96f; }
   public static int S(int n) { return (int)(n * K); }
   readonly Recorder rec; readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 50 };
-  readonly Label status, videoHint, clipHint, mbpsText, pcText, micText; readonly Slider mbps, pc, mic, length; readonly TextBox lengthBox; readonly Button dev, pcDev, ptt, save, dir, buf; bool startup; string cant;
+  readonly Label status, videoHint, clipHint, qualityText, pcText, micText; readonly Slider quality, pc, mic, length; readonly TextBox lengthBox; readonly Button dev, pcDev, ptt, save, dir, buf; bool startup; string cant;
   Control pttRow; Button waiting; bool armed; int y; long applyAt; float pcLevel, micLevel; int slow;
   List<KeyValuePair<string, string>> mics, outs;
 
@@ -903,7 +924,8 @@ class SettingsForm : Form {
     if (vk == 0x10) return "Shift"; if (vk == 0x11) return "Ctrl"; if (vk == 0x12) return "Alt"; if (vk == 0x14) return "Caps Lock"; if (vk >= 0x30 && vk <= 0x39) return ((char)vk).ToString();
     return ((Keys)vk).ToString();
   }
-  T Add<T>(T c, int x, int yy, int w, int h) where T : Control { c.SetBounds(S(x), S(yy), S(w), S(h)); Controls.Add(c); return c; }
+  T Add<T>(T c, int x, int yy, int w, int h) where T : Control { c.SetBounds(S(x + left), S(yy), S(w), S(h)); Controls.Add(c); if (below != null && left == 0) below.Add(c); return c; }
+  int left; List<Control> below;      // the column being filled, and what sits under the screens in the first one
   Label Text_(string t, int x, int yy, int w, Color c, float size = 9.5f, bool bold = false, ContentAlignment al = ContentAlignment.MiddleLeft) {
     return Add(new Label { Text = t, ForeColor = c, TextAlign = al, Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular) }, x, yy, w, 28);
   }
@@ -916,23 +938,30 @@ class SettingsForm : Form {
     for (int i = 0; i < names.Length; i++) { int me = i; var b = Add(Flat(names[i]), 150 + i * (w + 6), y, w, 30); b.Click += (s, e) => { pick(me); paint(); Changed(); }; bs.Add(b); }
     paint(); repaint += paint; y += 40; return bs;
   }
-  // One on/off button per screen, in the order they stand on the desk. The last one can't be turned off.
-  int screensY; string screensNow; readonly List<Button> screens = new List<Button>();
+  // One row per screen, in the order they stand on the desk: off, or the height to record it at.
+  // The rest of this column moves down to make room.
+  int screensY, rows, leftEnd, rightEnd; string screensNow; readonly List<Control> screens = new List<Control>(); Action lightScreens = () => { };
   void FillScreens() {
-    var all = Screens.All(); string now = string.Join("|", all.Select(m => m.Key + m.Box).ToArray());
-    if (now != screensNow) {
-      screensNow = now; foreach (var b in screens) b.Dispose(); screens.Clear(); if (all.Length == 0) return;
-      int w = (356 - (all.Length - 1) * 6) / all.Length;
+    var all = Screens.All(); string now = string.Join("|", all.Select(m => m.Key + m.Box + m.Id + m.Lines).ToArray());
+    if (now != screensNow && all.Length > 0) {
+      screensNow = now; foreach (var c in screens) c.Dispose(); screens.Clear(); lightScreens = () => { };
+      int was = left; left = 0; var keep = below; below = null;
       for (int i = 0; i < all.Length; i++) {
-        var m = all[i]; var b = Add(Flat(char.ToUpper(m.Label[0]) + m.Label.Substring(1) + (all.Length < 4 ? " " + m.Box.Width + "\u00D7" + m.Box.Height : "")), 150 + i * (w + 6), screensY, w, 30); b.Font = new Font("Segoe UI", all.Length == 3 ? 8f : 9.5f); screens.Add(b);
-        b.Click += (s, e) => {
-          var on = Screens.On(); bool lit = on.Any(x => x.Id == m.Id); if (lit && on.Length == 1) return;
-          if (lit) Cfg.Off = Cfg.Off.Concat(new[] { m.Id }).ToArray(); else Cfg.Off = Cfg.Off.Where(x => x != m.Id).ToArray();
-          Changed();
-        };
+        var m = all[i]; int yy = screensY + i * 40; var hs = new[] { 720, 1080, 1440, 2160 }.Where(h => h < m.Full).Concat(new[] { m.Full, m.Lines }).Distinct().OrderBy(h => h).ToList(); hs.Insert(0, 0);
+        screens.Add(Text_(m.Title + " " + m.Box.Width + "\u00D7" + m.Box.Height, 24, yy, 126, Dim, 9f)); int w = (356 - (hs.Count - 1) * 6) / hs.Count;
+        for (int j = 0; j < hs.Count; j++) {
+          int h = hs[j]; var b = Add(Flat(h == 0 ? "Off" : h + "p"), 150 + j * (w + 6), yy, w, 30); screens.Add(b);
+          b.Click += (s, e) => {
+            var on = Screens.On(); cant = h == 0 && on.Length == 1 && on[0].Id == m.Id ? "At least one screen has to stay on." : null;
+            if (cant == null) Cfg.SetHeight(m.Id, h); Changed();
+          };
+          lightScreens += () => { bool lit = h == (Screens.Recorded().Any(x => x.Id == m.Id) ? m.Lines : 0); b.BackColor = lit ? Accent : Panel_; b.FlatAppearance.MouseOverBackColor = lit ? Accent : Line; };
+        }
       }
+      left = was; below = keep; int by = (all.Length - rows) * 40; rows = all.Length;
+      if (below != null && by != 0) { foreach (var c in below) c.Top += S(by); leftEnd += by; ClientSize = new Size(ClientSize.Width, S(Math.Max(leftEnd, rightEnd))); }
     }
-    var rec_ = Screens.On(); for (int i = 0; i < screens.Count && i < all.Length; i++) { bool lit = rec_.Any(x => x.Id == all[i].Id); screens[i].BackColor = lit ? Accent : Panel_; screens[i].FlatAppearance.MouseOverBackColor = lit ? Accent : Line; }
+    lightScreens();
   }
   // Slider stops: 5 s apart up to 2 min, 15 s to 10 min, 30 s to 30 min, 1 min to 1 h, 5 min to 2 h. Anything else can be typed.
   static readonly int[] Lengths = Stops().ToArray();
@@ -955,14 +984,13 @@ class SettingsForm : Form {
 
   public SettingsForm(Recorder r) {
     rec = r; Text = "ClipKeeper"; BackColor = Bg; FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; KeyPreview = true; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
-    y = 16; Text_("ClipKeeper", 24, y, 120, Color.White, 13f, true); status = Text_("", 146, y + 1, 160, Dim);
+    y = 16; Text_("ClipKeeper", 24, y, 120, Color.White, 13f, true); status = Text_("", 146, y + 1, 160, Dim); left = 530;
     var clip = Add(Flat("Save clip now"), 330, y, 130, 30); clip.Click += (s, e) => Saver.Save(Cfg.Seconds);
-    var close = Add(Flat("\u2715"), 470, y, 36, 30); close.Click += (s, e) => Shut(); y += 36;
+    var close = Add(Flat("\u2715"), 470, y, 36, 30); close.Click += (s, e) => Shut(); y += 36; int top = y; left = 0;
 
-    Head("Video");
-    Text_("Screens", 24, y, 120, Dim); screensY = y; FillScreens(); y += 40;
-    int[] hs = { 1440, 1080, 720 }, fs = { 30, 60 };
-    Choice("Resolution", new[] { "1440p", "1080p", "720p" }, () => Array.FindIndex(hs, h => h == Cfg.Height), i => Cfg.Height = hs[i]);
+    Head("Screens"); screensY = y; FillScreens(); y += rows * 40; below = new List<Control>();
+
+    Head("Video"); int[] fs = { 30, 60 };
     string[] encs = { "h264", "hevc", "av1", "x264" };
     var eb = Choice("Encoder", new[] { "H.264", "HEVC", "AV1", "Software" }, () => Array.IndexOf(encs, Cfg.Encoder), i => {
       cant = Encoders.Has(encs[i]) ? null : i == 2 ? "This PC can't encode AV1. It needs an RTX 40 series or newer." : "This PC can't encode that. It needs an NVIDIA card.";
@@ -970,8 +998,18 @@ class SettingsForm : Form {
     });
     repaint += () => { for (int i = 0; i < encs.Length; i++) eb[i].ForeColor = Encoders.Has(encs[i]) ? Color.White : Color.FromArgb(105, 108, 115); }; repaint();
     Choice("Frame rate", new[] { "30 fps", "60 fps" }, () => Array.IndexOf(fs, Cfg.Fps), i => Cfg.Fps = fs[i]);
-    mbps = Slide("Bitrate", 5, 150, 1, Cfg.Mbps, out mbpsText, false); mbps.Moved += () => { Cfg.Mbps = mbps.Value; Changed(); };
+    quality = Slide("Quality", 25, 300, 5, Cfg.Quality, out qualityText, false); quality.Mark = 100; quality.Moved += () => { Cfg.Quality = quality.Value; Changed(); };
     y -= 8; videoHint = Text_("", 150, y, 356, Dim, 8.5f); y += 30;
+
+    Head("App");
+    int[] dots = { 1, 0, 2 };
+    Choice("On screen", new[] { "Dot + messages", "Messages only", "Nothing" }, () => Array.IndexOf(dots, Cfg.Dot), i => Cfg.Dot = dots[i]);
+    startup = Startup.On;
+    Choice("Start with PC", new[] { "On", "Off" }, () => startup ? 0 : 1, i => {
+      try { Startup.Set(i == 0); } catch (Exception ex) { Log.Say("startup: " + ex.Message); MessageBox.Show(this, "Couldn't change it: " + ex.Message, "ClipKeeper"); }
+      startup = Startup.On; Log.Say("start with Windows: " + (startup ? "on" : "off"));
+    });
+    leftEnd = y + 14; y = top; left = 530;
 
     Head("Clip");
     Label none; length = Slide("Length", 0, Lengths.Length - 1, 1, Nearest(Cfg.Seconds), out none, false); none.Dispose(); y -= 38;
@@ -990,14 +1028,6 @@ class SettingsForm : Form {
     var openBuf = Add(Flat("Open"), 416, y, 90, 30); openBuf.Click += (s, e) => { try { Directory.CreateDirectory(Cfg.Buffer); } catch { } Process.Start("explorer.exe", "\"" + Cfg.Buffer + "\""); }; y += 34;
     clipHint = Text_("", 150, y, 356, Dim, 8.5f); y += 30;
 
-    int[] dots = { 1, 0, 2 };
-    Choice("On screen", new[] { "Dot + messages", "Messages only", "Nothing" }, () => Array.IndexOf(dots, Cfg.Dot), i => Cfg.Dot = dots[i]);
-    startup = Startup.On;
-    Choice("Start with PC", new[] { "On", "Off" }, () => startup ? 0 : 1, i => {
-      try { Startup.Set(i == 0); } catch (Exception ex) { Log.Say("startup: " + ex.Message); MessageBox.Show(this, "Couldn't change it: " + ex.Message, "ClipKeeper"); }
-      startup = Startup.On; Log.Say("start with Windows: " + (startup ? "on" : "off"));
-    });
-
     Head("Sound");
     pc = Slide("PC sound", 0, 200, 5, Cfg.PcVolume, out pcText, true); pc.Mark = 100; pc.Moved += () => { Cfg.PcVolume = pc.Value; Changed(); };
     mic = Slide("Microphone", 0, 400, 5, Cfg.MicVolume, out micText, true); mic.Mark = 100; mic.Moved += () => { Cfg.MicVolume = mic.Value; Changed(); };
@@ -1008,7 +1038,7 @@ class SettingsForm : Form {
     Choice("Record mic", new[] { "While held", "Always", "Never" }, () => Array.IndexOf(modes, Cfg.Mic), i => Cfg.Mic = modes[i]);
     pttRow = Text_("Hold key", 24, y, 120, Dim); ptt = Add(Flat(""), 150, y, 175, 30); ptt.Click += (s, e) => Wait(ptt); y += 46;
 
-    ClientSize = new Size(S(530), S(y)); Show_();
+    rightEnd = y; ClientSize = new Size(S(1060), S(Math.Max(leftEnd, rightEnd))); Show_();
     tick.Tick += (s, e) => Tick(); tick.Start(); Disposed += (s, e) => tick.Dispose();
     Native.HideFromCapture(Handle);
     try { int round = 2; DwmSetWindowAttribute(Handle, 33, ref round, 4); } catch { }
@@ -1032,7 +1062,7 @@ class SettingsForm : Form {
   public void Toggle() { if (Visible) Shut(); else Open(); }
   public void Open() {
     if (!Visible) {
-      before = Native.GetForegroundWindow(); mics = Sound.Devices(true); outs = Sound.Devices(false); mbps.Value = Cfg.Mbps; length.Value = Nearest(Cfg.Seconds); pc.Value = Cfg.PcVolume; mic.Value = Cfg.MicVolume; repaint(); Show_();
+      before = Native.GetForegroundWindow(); mics = Sound.Devices(true); outs = Sound.Devices(false); quality.Value = Cfg.Quality; length.Value = Nearest(Cfg.Seconds); pc.Value = Cfg.PcVolume; mic.Value = Cfg.MicVolume; repaint(); Show_();
       ThreadPool.QueueUserWorkItem(_ => { bool on = Startup.On; try { BeginInvoke(new Action(() => { if (on != startup) { startup = on; repaint(); } })); } catch { } });   // asking Windows takes a moment
       var b = Screen.PrimaryScreen.WorkingArea; Location = new Point(b.Left + (b.Width - Width) / 2, b.Top + (b.Height - Height) / 2);
     }
@@ -1067,9 +1097,9 @@ class SettingsForm : Form {
   static string Free(string d) { try { return new DriveInfo(Path.GetPathRoot(d)).AvailableFreeSpace / 1000000000 + " GB"; } catch { return "unknown"; } }
   void Show_() {
     FillScreens();
-    mbpsText.Text = Cfg.Mbps + " Mbps"; pcText.Text = Cfg.PcVolume + "%"; micText.Text = Cfg.MicVolume + "%";
-    int good = Math.Max(5, (int)Math.Round(Cfg.Height * Cfg.Height * 16.0 / 9 * Cfg.Fps * (Cfg.Encoder == "av1" ? 0.1 : Cfg.Encoder == "hevc" ? 0.12 : 0.18) / 1e6)); mbps.Mark = good; mbps.Invalidate();
-    videoHint.Text = cant != null ? cant : !Encoders.Has(Cfg.Encoder) ? "This PC doesn't have that encoder. Pick another." : "About " + good + " Mbps" + (Screens.Count > 1 ? " per screen" : "") + " looks good. " + (Cfg.Encoder == "x264" ? "Uses the processor; may slow games." : "Encodes on the NVIDIA card.");
+    qualityText.Text = Cfg.Quality + "%"; pcText.Text = Cfg.PcVolume + "%"; micText.Text = Cfg.MicVolume + "%";
+    var on = Screens.Recorded(); string rates = on.Length > 3 ? on.Sum(m => Cfg.Rate(m.Video)) + " Mbps in total. " : (on.Length == 1 ? "" : string.Join(", ", on.Select(m => m.Title + " " + Cfg.Rate(m.Video)).Take(on.Length - 1).ToArray()) + ", " + on.Last().Title + " ") + (on.Length > 0 ? Cfg.Rate(on.Last().Video) + " Mbps. " : "");
+    videoHint.Text = cant != null ? cant : !Encoders.Has(Cfg.Encoder) ? "This PC doesn't have that encoder. Pick another." : Cfg.Encoder == "h264" && on.Any(m => m.Shrunk) ? on.First(m => m.Shrunk).Title + " gets shrunk: H.264 stops at 4096 wide. HEVC doesn't." : rates + (Cfg.Encoder == "x264" ? "Uses the processor; may slow games." : "Encodes on the NVIDIA card.");
     double gb = Cfg.Size / 1e9; string c = Free(Cfg.Clips), f = Free(Cfg.Buffer);
     if (!lengthBox.Focused) lengthBox.Text = Time(Cfg.Seconds);
     clipHint.Text = Cfg.RamOn ? "Uses about " + gb.ToString("0.0") + " GB of " + Math.Round(Memory.Total / 1073741824.0) + " GB memory. Clips drive: " + c + " free."
@@ -1094,7 +1124,7 @@ class SettingsForm : Form {
     micLevel = Cfg.Mic == "off" ? 0 : Fall(micLevel, rec.mic, Cfg.MicVolume); mic.Level = micLevel; mic.Invalidate();
     if (++slow % 10 == 0) status.Text = Saver.Waiting > 0 ? "Saving clip " + Math.Max(0, Saver.Percent) + "%" : rec.Paused ? "Paused" : rec.Recording ? "\u25CF Recording" : "Restarting...";
     status.ForeColor = rec.Recording ? Color.FromArgb(70, 200, 120) : Dim;
-    if (applyAt == 0 && Cfg.Setup != applied) { applied = Cfg.Setup; mbps.Value = Cfg.Mbps; length.Value = Nearest(Cfg.Seconds); repaint(); Show_(); }   // settings.txt was edited
+    if (applyAt == 0 && Cfg.Setup != applied) { applied = Cfg.Setup; quality.Value = Cfg.Quality; length.Value = Nearest(Cfg.Seconds); repaint(); Show_(); }   // settings.txt was edited
   }
 }
 
