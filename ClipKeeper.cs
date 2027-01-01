@@ -98,7 +98,7 @@ static class Cfg {
   public static void UseBuffer(string d) { lock (bl) { if (buffers.Any(b => Same(b, d))) return; buffers = buffers.Concat(new[] { d }).ToArray(); } Save(); }
   public static void DropBuffer(string d) { lock (bl) buffers = buffers.Where(b => !Same(b, d)).ToArray(); Save(); }
   // Pieces can only be joined with others recorded in the same format, so it goes in their names.
-  public static string Format(Size z) { return z.Width + "x" + z.Height + "x" + Fps + "x" + Rate(z) + (Encoder == "h264" ? "" : "x" + Encoder); }
+  public static string Format(Size z) { return z.Width + "x" + z.Height + "x" + Fps + "x" + Rate(z) + (Encoder == "h264" ? "" : "x" + Encoder) + "x3a"; }      // 3a: three sound tracks
   public static string Place { get { return RamOn ? "memory" : Buffer; } }
   public static string Setup { get { return Fps + " " + Quality + " " + Encoder + " " + Height + " " + Heights + " " + Place; } }   // a change here restarts the ffmpegs it matters to
   // Mbps for a picture of this size: what looks good with this encoder, times the chosen quality.
@@ -106,7 +106,7 @@ static class Cfg {
   public static int Rate(Size z) { return In((int)Math.Round(Good(z) * Quality / 100), 2, 400); }
   public const int MinLength = 10, MaxLength = 7200;
   // Expected size of the buffer, and whether it is kept in memory: only if it fits in half of it.
-  public static double Size { get { return Screens.Recorded().Sum(m => Rate(m.Video) + 0.2) * 125000 * Seconds; } }
+  public static double Size { get { return Screens.Recorded().Sum(m => Rate(m.Video) + 0.55) * 125000 * Seconds; } }
   public static bool RamOn { get { return Ram == 1 && Size <= Memory.Limit; } }
   static int In(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
   public static void Load() {
@@ -326,6 +326,12 @@ interface IMMDevice {
   [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
   [PreserveSig] int GetState(out int state);
 }
+[ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioEndpointVolume {      // only GetMute is used; the others hold its place
+  [PreserveSig] int A(); [PreserveSig] int B(); [PreserveSig] int C(); [PreserveSig] int D(); [PreserveSig] int E(); [PreserveSig] int F();
+  [PreserveSig] int G(); [PreserveSig] int H(); [PreserveSig] int I(); [PreserveSig] int J(); [PreserveSig] int K(); [PreserveSig] int L();
+  [PreserveSig] int GetMute(out int muted);
+}
 [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IAudioClient {
   [PreserveSig] int Initialize(int mode, uint flags, long dur, long period, IntPtr fmt, IntPtr session);
@@ -361,11 +367,25 @@ class Sound {
     this.mic = mic; name = mic ? "microphone" : "speakers";
     new Thread(Loop) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
   }
-  public void MixInto(int[] mix, long pos, int n, int percent) {
+  // Takes the sound out of the ring, leaving silence for when the device stops sending.
+  public void Take(short[] o, long pos, int n) {
     lock (ring) for (int i = 0; i < n; i++) {
-      int r = (int)((pos + i) % N) * 2;
-      mix[i * 2] += ring[r] * percent / 100; mix[i * 2 + 1] += ring[r + 1] * percent / 100; ring[r] = ring[r + 1] = 0;
+      int r = (int)((pos + i) % N) * 2; o[i * 2] = ring[r]; o[i * 2 + 1] = ring[r + 1]; ring[r] = ring[r + 1] = 0;
     }
+  }
+  // Why this sound is missing from the recording, or null if all is well.
+  long failedAt; volatile string failure, problem, heard;
+  public string Trouble { get {
+    if (mic && Cfg.Mic == "off") return null;
+    long f = Interlocked.Read(ref failedAt); return f != 0 && Clock.Now100() - f > 30000000 ? failure : problem;
+  } }
+  string Problem(string id, IAudioEndpointVolume vol, long since) {
+    string want = mic ? Cfg.MicDevice : Cfg.PcDevice; int muted;
+    if (want != "" && id != want) return (mic ? "Your microphone" : "Your sound device") + " is unplugged, using the Windows default";
+    if (!mic) return null;      // silence is normal when nothing is playing
+    if (vol != null && vol.GetMute(out muted) >= 0 && muted != 0) return "Your microphone is muted in Windows";
+    // A working microphone always picks up a little noise. Noise removal can hide that, so this is only about one that never made a sound.
+    return heard != id && Clock.Now100() - since > 600000000 ? "Your microphone is completely silent" : null;
   }
   static void Chk(int hr, string what) { if (hr < 0) throw new Exception(what + " 0x" + hr.ToString("X8")); }
   static string DefaultId(IMMDeviceEnumerator e, int flow, out IMMDevice d) {
@@ -395,8 +415,10 @@ class Sound {
     string lastErr = null;
     while (true) {
       if (mic && Cfg.Mic == "off") { Peak = 0; Thread.Sleep(300); continue; }   // off means the mic isn't even opened
-      try { Session(() => lastErr = null); }
-      catch (Exception ex) { if (ex.Message != lastErr) { lastErr = ex.Message; Log.Say(name + ": " + lastErr + "; retrying"); } }
+      try { Session(() => { lastErr = null; Interlocked.Exchange(ref failedAt, 0); }); }
+      catch (Exception ex) {
+        failure = mic ? (ex.Message.StartsWith("no default") ? "No microphone found" : "Your microphone isn't working, trying again") : "PC sound isn't being recorded, trying again";
+        Interlocked.CompareExchange(ref failedAt, Clock.Now100(), 0); if (ex.Message != lastErr) { lastErr = ex.Message; Log.Say(name + ": " + lastErr + "; retrying"); } }
       Thread.Sleep(1000);
     }
   }
@@ -413,11 +435,11 @@ class Sound {
       Chk(ac.Initialize(0, 0x88000000u | (mic ? 0u : 0x20000u), 5000000, 0, fmt, IntPtr.Zero), "Initialize");
     } finally { Marshal.FreeHGlobal(fmt); }
     g = typeof(IAudioCaptureClient).GUID; Chk(ac.GetService(ref g, out o), "GetService");
-    var cc = (IAudioCaptureClient)o;
+    var cc = (IAudioCaptureClient)o; g = typeof(IAudioEndpointVolume).GUID; var vol = dev.Activate(ref g, 23, IntPtr.Zero, out o) >= 0 ? o as IAudioEndpointVolume : null;
     Chk(ac.Start(), "Start");
     Log.Say(name + ": recording from " + id); ok();
     try {
-      long next = -1; double drift = 0; long check = Clock.Now100(); short[] tmp = new short[0];
+      long next = -1; double drift = 0; long check = Clock.Now100(), since = check; problem = Problem(id, vol, since); short[] tmp = new short[0];
       while (true) {
         Thread.Sleep(8);
         if (mic && Cfg.Mic == "off") { Log.Say("microphone: off"); return; }
@@ -437,6 +459,7 @@ class Sound {
             }
           } else if (next < 0) next = Clock.Frame(Clock.Now100()) - n;
           int top = 0; for (int i = 0; i < n * 2; i++) { int a = Math.Abs((int)tmp[i]); if (a > top) top = a; }
+          if (top > 0 && heard != id) heard = id;
           if (top / 32768f > Peak) Peak = top / 32768f;
           float want = Open() ? 1f : 0f, step = (want - gain) / n;
           lock (ring) for (int i = 0; i < n; i++) {
@@ -448,9 +471,10 @@ class Sound {
         if (Clock.Now100() - check > 20000000) {
           check = Clock.Now100(); IMMDevice d2; string id2 = Pick(en, out d2); Marshal.ReleaseComObject(d2);
           if (id2 != id) { Log.Say(name + ": switching device"); return; }
+          problem = Problem(id, vol, since);
         }
       }
-    } finally { try { ac.Stop(); } catch { } Marshal.ReleaseComObject(cc); Marshal.ReleaseComObject(ac); Marshal.ReleaseComObject(dev); }
+    } finally { try { ac.Stop(); } catch { } if (vol != null) Marshal.ReleaseComObject(vol); Marshal.ReleaseComObject(cc); Marshal.ReleaseComObject(ac); Marshal.ReleaseComObject(dev); }
   }
 }
 
@@ -476,25 +500,30 @@ static class Away {
   public static string Describe() { return (Locked ? "locked" : "not locked") + ", display " + (DisplayOff ? "off" : "on") + ", last input " + unchecked((uint)Environment.TickCount - InputAt) / 1000 + " s ago"; }
 }
 
-// Mixes the PC sound and the microphone once, for every screen's recording to read.
+// Puts the PC sound and the microphone together once, for every screen's recording to read. Six channels:
+// both mixed, the PC sound alone and the microphone alone, each in stereo.
 class Mixer {
-  const int C = 480; readonly byte[] ring = new byte[Sound.N * 4]; long end;
+  public const int C = 480, Bytes = 12; readonly byte[] ring = new byte[Sound.N * Bytes]; long end;
   public long End { get { return Interlocked.Read(ref end); } }      // sample number up to which the mix is ready
   public Mixer(Sound speakers, Sound mic) {
     end = Clock.Frame(Clock.Now100()) - 9600;
     new Thread(() => {
-      var mix = new int[C * 2]; double lim = 1; long pos = end;
+      var mix = new int[C * 2]; short[] a = new short[C * 2], b = new short[C * 2]; double lim = 1; long pos = end;
       while (true) {
         long target = Clock.Frame(Clock.Now100()) - 9600;      // 0.2 s behind, so all sound has arrived
         if (target - pos > 48000 * 20) pos = target;           // the PC was asleep
         while (pos + C <= target) {
-          Array.Clear(mix, 0, mix.Length); speakers.MixInto(mix, pos, C, Cfg.PcVolume); mic.MixInto(mix, pos, C, Cfg.MicVolume);
+          speakers.Take(a, pos, C); mic.Take(b, pos, C); int va = Cfg.PcVolume, vb = Cfg.MicVolume;
+          for (int i = 0; i < C * 2; i++) mix[i] = a[i] * va / 100 + b[i] * vb / 100;      // only the mix gets the volume settings
           // Limiter: turn loud moments down smoothly instead of letting boosted sound crackle.
           int top = 1; for (int i = 0; i < C * 2; i++) top = Math.Max(top, Math.Abs(mix[i]));
           double to = Math.Min(1, 32000.0 / top), from = Math.Min(lim, 1); to = to < from ? to : Math.Min(to, from + 0.02);
           if (from < 1 || to < 1) for (int i = 0; i < C * 2; i++) mix[i] = (int)(mix[i] * (from + (to - from) * Math.Min(1, i / 96.0)));
-          lim = to; int at = (int)(pos % Sound.N) * 4;
-          for (int i = 0; i < C * 2; i++) { int v = Math.Max(-32768, Math.Min(32767, mix[i])); ring[at] = (byte)v; ring[at + 1] = (byte)(v >> 8); at = (at + 2) % ring.Length; }
+          lim = to; int at = (int)(pos % Sound.N) * Bytes;
+          for (int i = 0; i < C; i++) {
+            for (int k = 0; k < 6; k++) { int j = i * 2 + k % 2, v = k < 2 ? Math.Max(-32768, Math.Min(32767, mix[j])) : k < 4 ? a[j] : b[j]; ring[at] = (byte)v; ring[at + 1] = (byte)(v >> 8); at += 2; }
+            if (at == ring.Length) at = 0;
+          }
           pos += C; Interlocked.Exchange(ref end, pos);
         }
         Thread.Sleep(10);
@@ -502,7 +531,7 @@ class Mixer {
     }) { IsBackground = true, Priority = ThreadPriority.AboveNormal }.Start();
   }
   public void Read(long pos, byte[] b) {
-    int at = (int)(pos % Sound.N) * 4, k = Math.Min(b.Length, ring.Length - at); Buffer.BlockCopy(ring, at, b, 0, k); Buffer.BlockCopy(ring, 0, b, k, b.Length - k);
+    int at = (int)(pos % Sound.N) * Bytes, k = Math.Min(b.Length, ring.Length - at); Buffer.BlockCopy(ring, at, b, 0, k); Buffer.BlockCopy(ring, 0, b, k, b.Length - k);
   }
 }
 
@@ -523,6 +552,8 @@ class Recorder {
   public void Ptt() { Interlocked.Exchange(ref pttUntil, Clock.Now100() + 2500000); }
   public bool Recording { get { var c = cams; return c.Length > 0 && c.All(x => x.Recording); } }
   public bool Reload { get { return cams.Any(x => x.Reload); } set { foreach (var c in cams) c.Reload = value && c.Outdated; } }
+  // Something wrong with the sound, or null.
+  public string Trouble { get { return Paused || Away.Now ? null : mic.Trouble ?? speakers.Trouble; } }
   // The screen that should be recording but hasn't been for a while, if any.
   public Cam Down { get { return Paused ? null : cams.FirstOrDefault(c => !c.Recording && !c.Waiting && Clock.Now100() - c.DownSince > 80000000); } }
 
@@ -624,16 +655,17 @@ class Cam {
     if (enc == "x264") grab += (dda ? "" : ",hwdownload,format=bgra") + ",scale=out_color_matrix=bt601:out_range=tv,format=nv12";
     string stem = "r" + run + "-" + format + "_", ext = enc == "av1" ? ".nut" : ".ts";
     string args = "-hide_banner -nostdin -loglevel warning -progress pipe:1 -stats_period 0.5 -init_hw_device d3d11va " +
-      "-thread_queue_size 1024 -f s16le -ar 48000 -ac 2 -i pipe:0 " +
+      "-thread_queue_size 1024 -f s16le -ar 48000 -ac 6 -i pipe:0 " +
       "-filter_complex \"" + grab + ",setpts='PTS+if(eq(N,0),st(0," + off + "),if(lt(N,120),st(0,min(ld(0)," + off + ")),ld(0)))',fps=" + fps + "[v]\" " +
-      "-map [v] -map 0:a " + codec + " -b:v " + mbps + "M -maxrate " + mbps * 3 / 2 + "M -bufsize " + mbps * 2 + "M " +
+      "-filter_complex \"[0:a]asplit=3[x][y][z];[x]pan=stereo|c0=c0|c1=c1[mix];[y]pan=stereo|c0=c2|c1=c3[pc];[z]pan=stereo|c0=c4|c1=c5[mic]\" " +
+      "-map [v] -map [mix] -map [pc] -map [mic] " + codec + " -b:v " + mbps + "M -maxrate " + mbps * 3 / 2 + "M -bufsize " + mbps * 2 + "M " +
       "-g " + fps * 2 + " -forced-idr 1 -force_key_frames expr:gte(t,n_forced*2-" + late + ") " +
       // The encoder converts with the BT.601 matrix, so label it that way or colours shift.
       "-bsf:v " + (enc == "av1" ? "av1_metadata=color_primaries=1:transfer_characteristics=1:matrix_coefficients=6:color_range=tv "
         : (enc == "hevc" ? "hevc" : "h264") + "_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=6:video_full_range_flag=0 ") +
       // fifo writes from its own thread with a few minutes of room in memory, so a disk kept
       // busy by saving a clip can't stall the recording.
-      "-c:a aac -b:a 192k -max_interleave_delta 2000000 -f fifo -queue_size 20000 -fifo_format segment -format_opts segment_time=2:segment_format=" + (enc == "av1" ? "nut:segment_format_options=write_index=0" : "mpegts") + " " + (ram ? Memory.Feed.Root : "") + stem + "%06d" + ext;
+      "-c:a aac -b:a 192k -b:a:2 128k -max_interleave_delta 2000000 -f fifo -queue_size 20000 -fifo_format segment -format_opts segment_time=2:segment_format=" + (enc == "av1" ? "nut:segment_format_options=write_index=0" : "mpegts") + " " + (ram ? Memory.Feed.Root : "") + stem + "%06d" + ext;
     var tail = new Queue<string>();
     using (ram ? new Memory.Feed(stem, ext) : null) using (var p = new Process()) {
       p.StartInfo = new ProcessStartInfo(Cfg.Ffmpeg, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = buffer };
@@ -647,10 +679,10 @@ class Cam {
       string stuck = null; bool stop = false;
       var writer = new Thread(() => {
         try {
-          var os = p.StandardInput.BaseStream; long pos = Clock.Frame(start); var buf = new byte[480 * 4];
+          var os = p.StandardInput.BaseStream; long pos = Clock.Frame(start); var buf = new byte[Mixer.C * Mixer.Bytes];
           while (!stop) {
             long end = sound.End; if (end - pos > 48000 * 20) { stuck = "fell 20 s behind"; return; }   // also catches sleep/resume
-            for (; pos + 480 <= end && !stop; pos += 480) { sound.Read(pos, buf); os.Write(buf, 0, buf.Length); }
+            for (; pos + Mixer.C <= end && !stop; pos += Mixer.C) { sound.Read(pos, buf); os.Write(buf, 0, buf.Length); }
             os.Flush(); Thread.Sleep(10);
           }
         } catch (Exception ex) { if (!stop) stuck = "sound feed: " + ex.Message; }
@@ -705,12 +737,14 @@ static class Saver {
   static long doneBytes, allBytes;
 
   // av1_metadata drops the half-written last frame of an interrupted recording, which would make the mp4 unreadable.
+  // Players use the first track, editors show all three.
+  static readonly string Tracks = string.Concat(new[] { "Mix", "PC", "Mic" }.Select((n, i) => "-metadata:s:a:" + i + " title=" + n + " -metadata:s:a:" + i + " handler_name=" + n + " -disposition:a:" + i + (i == 0 ? " default " : " 0 ")).ToArray());
   static void Join(string hold, List<string> names, string dst) {
     var list = new StringBuilder("ffconcat version 1.0\n"); int runs = 0;
     foreach (var g in names.GroupBy(n => n.Split('_')[0])) { runs++; list.Append("file 'concat:" + string.Join("|", g.Select((n, i) => i > 0 && n.EndsWith(".nut") ? "subfile,,start,25,end,0,,:" + n : n).ToArray()) + "'\n"); }   // NUT starts with a 25-byte label that may only appear once
     File.WriteAllText(Path.Combine(hold, "list.txt"), list.ToString());
     var sw = Stopwatch.StartNew(); var err = new StringBuilder(); long want = names.Sum(n => new FileInfo(Path.Combine(hold, n)).Length);
-    var psi = new ProcessStartInfo(Cfg.Ffmpeg, "-hide_banner -nostdin -loglevel error -progress pipe:1 -stats_period 0.5 -y -protocol_whitelist file,concat,subfile -safe 0 -f concat -i list.txt -map 0:v -map 0:a -c copy " + (names[0].Contains("xhevc") ? "-tag:v hvc1 " : names[0].Contains("xav1") ? "-tag:v av01 -bsf:v av1_metadata " : "") + "-bsf:a aac_adtstoasc -f mp4 \"" + dst + ".part\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = hold };
+    var psi = new ProcessStartInfo(Cfg.Ffmpeg, "-hide_banner -nostdin -loglevel error -progress pipe:1 -stats_period 0.5 -y -protocol_whitelist file,concat,subfile -safe 0 -f concat -i list.txt -map 0:v -map 0:a -c copy " + (names[0].Contains("xhevc") ? "-tag:v hvc1 " : names[0].Contains("xav1") ? "-tag:v av01 -bsf:v av1_metadata " : "") + (names[0].Contains("x3a") ? Tracks : "") + "-bsf:a aac_adtstoasc -f mp4 \"" + dst + ".part\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = hold };
     using (var p = Process.Start(psi)) {
       Native.Tie(p); try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
       p.ErrorDataReceived += (s, e) => { if (e.Data != null && err.Length < 2000) err.Append(e.Data + "\n"); }; p.BeginErrorReadLine();
@@ -865,6 +899,7 @@ class Pill : Form {
   protected override bool ShowWithoutActivation { get { return true; } }
   protected override CreateParams CreateParams { get { var c = base.CreateParams; c.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x8 | 0x8000000; return c; } }
   protected override void OnFormClosing(FormClosingEventArgs e) { e.Cancel = e.CloseReason == CloseReason.UserClosing; }   // only Windows shutting down may close it
+  public bool Busy { get { return Clock.Now100() < until || Saver.Waiting > 0; } }
   public void Say(string s, bool isBad) { text = s; bad = isBad; until = Clock.Now100() + (isBad ? 80000000 : 50000000); }
   public void Status(bool recording, bool paused, string down) {
     if (Cfg.Dot == 2) { if (Visible) Hide(); shown = null; return; }
@@ -992,7 +1027,7 @@ class SettingsForm : Form {
 
   public SettingsForm(Recorder r) {
     rec = r; Text = "ClipKeeper"; BackColor = Bg; FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; KeyPreview = true; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
-    y = 16; Text_("ClipKeeper", 24, y, 120, Color.White, 13f, true); status = Text_("", 146, y + 1, 160, Dim); left = 530;
+    y = 16; Text_("ClipKeeper", 24, y, 120, Color.White, 13f, true); status = Text_("", 146, y + 1, 540, Dim); left = 530;
     var clip = Add(Flat("Save clip now"), 330, y, 130, 30); clip.Click += (s, e) => Saver.Save(Cfg.Seconds);
     var close = Add(Flat("\u2715"), 470, y, 36, 30); close.Click += (s, e) => Shut(); y += 36; int top = y; left = 0;
 
@@ -1130,8 +1165,8 @@ class SettingsForm : Form {
     if (!Visible || rec == null) return;
     pcLevel = Fall(pcLevel, rec.speakers, Cfg.PcVolume); pc.Level = pcLevel; pc.Invalidate();
     micLevel = Cfg.Mic == "off" ? 0 : Fall(micLevel, rec.mic, Cfg.MicVolume); mic.Level = micLevel; mic.Invalidate();
-    if (++slow % 10 == 0) status.Text = Saver.Waiting > 0 ? "Saving clip " + Math.Max(0, Saver.Percent) + "%" : rec.Paused ? "Paused" : rec.Recording ? "\u25CF Recording" : "Restarting...";
-    status.ForeColor = rec.Recording ? Color.FromArgb(70, 200, 120) : Dim;
+    if (++slow % 10 == 0) status.Text = Saver.Waiting > 0 ? "Saving clip " + Math.Max(0, Saver.Percent) + "%" : rec.Paused ? "Paused" : rec.Recording ? "\u25CF Recording" + (rec.Trouble != null ? ". " + rec.Trouble : "") : "Restarting...";
+    status.ForeColor = rec.Recording && rec.Trouble != null ? Color.Orange : rec.Recording ? Color.FromArgb(70, 200, 120) : Dim;
     if (applyAt == 0 && Cfg.Setup != applied) { applied = Cfg.Setup; quality.Value = Cfg.Quality; length.Value = Nearest(Cfg.Seconds); repaint(); Show_(); }   // settings.txt was edited
   }
 }
@@ -1186,12 +1221,17 @@ static class Program {
     var ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
     Saver.Tell = (s, bad) => ui.Post(_ => pill.Say(s, bad), null);
     string openAsk = Path.Combine(Cfg.Dir, "open.now"); var hb = new Heartbeat { Hotkey = win.Toggle }; hb.Listen(overlayVk); var beats = new List<Heartbeat> { hb }; overlayKey = at => ui.Post(_ => hb.Press(true, at), null); var t = new System.Windows.Forms.Timer { Interval = 250 };
+    string told = null; var toldAt = new Dictionary<string, long>();
     t.Tick += (s, e) => {
       if (File.Exists(openAsk)) { try { File.Delete(openAsk); } catch { } open(); }
       var cams = rec.Cams; while (beats.Count < cams.Length) beats.Add(new Heartbeat());
       for (int i = 0; i < beats.Count; i++) { bool on = i < cams.Length && !rec.Paused; beats[i].Beat(on && (cams[i].Stalled || !Screens.Fullscreen(cams[i].Mon.Box)), on ? cams[i].Mon.Box : Rectangle.Empty); }
-      var ic = rec.Paused ? grey : rec.Recording ? green : yellow;
-      if (tray.Icon != ic) { tray.Icon = ic; tray.Text = "ClipKeeper: " + (rec.Paused ? "paused" : rec.Recording ? "recording, Alt+" + SettingsForm.KeyName(Cfg.SaveKey) + " saves" : "restarting"); }
+      // Each problem is told once, and the same one not again for five minutes in case it comes and goes.
+      string trouble = rec.Trouble; long at, now = Clock.Now100();
+      if (trouble != told && !pill.Busy) { told = trouble; if (trouble != null && !(toldAt.TryGetValue(trouble, out at) && now - at < 3000000000)) { toldAt[trouble] = now; Log.Say("warning: " + trouble); pill.Say(trouble, true); } }
+      var ic = rec.Paused ? grey : rec.Recording && trouble == null ? green : yellow;
+      string tip = "ClipKeeper: " + (rec.Paused ? "paused" : !rec.Recording ? "restarting" : trouble ?? "recording, Alt+" + SettingsForm.KeyName(Cfg.SaveKey) + " saves"); if (tip.Length > 63) tip = tip.Substring(0, 60) + "...";      // Windows allows no more
+      if (tray.Icon != ic) tray.Icon = ic; if (tray.Text != tip) tray.Text = tip;
       var down = rec.Down; pill.Status(rec.Recording, rec.Paused, down == null ? null : cams.Length > 1 ? "Not recording the " + down.Mon.Label + " screen, trying again" : "Not recording, trying again");
     };
     Saver.Resume(); t.Start(); Application.Run(); GC.KeepAlive(mutex);
