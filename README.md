@@ -6,21 +6,13 @@ It copies the screen through Windows and does not open, hook or inject into game
 
 ## Install
 
-Needs Windows 11, an NVIDIA graphics card (or a fast processor, with the Software encoder) and ffmpeg 8.1 or newer:
+1. Download [**ClipKeeper-Setup.exe**](https://github.com/nicholasmayerrupert/ClipKeeper/releases/latest/download/ClipKeeper-Setup.exe) and open it.
+2. If Windows says it protected your PC, click "More info", then "Run anyway". It says that because the file isn't signed.
+3. Click Install, and Yes when Windows asks for permission.
 
-```
-winget install BtbN.FFmpeg.GPL.8.1
-```
+That's all. ClipKeeper is now recording, and starts with your PC. Press Alt+F10 to save a clip and Alt+Z for the menu. Clips go to `Videos\ClipKeeper`.
 
-Then download `ClipKeeper.exe` from [Releases](https://github.com/nicholasmayerrupert/ClipKeeper/releases/latest), put it in a folder of its own (its settings and log are kept beside it), run it, and set "Start with PC" to On in the overlay (Alt+Z). The exe isn't signed, so Windows may warn the first time.
-
-Or build it yourself. From an administrator PowerShell in this folder:
-
-```
-powershell -ExecutionPolicy Bypass -File install.ps1
-```
-
-This builds the app with the C# compiler that ships with Windows, installs it to `%LOCALAPPDATA%\ClipKeeper`, and starts it now and at every sign-in. Run it again to update.
+Needs 64-bit Windows 11. An NVIDIA graphics card is best; without one the processor does the work, which can slow games down. Everything else is included.
 
 ## Use
 
@@ -43,14 +35,18 @@ This builds the app with the C# compiler that ships with Windows, installs it to
 
 ## Files
 
-Next to the app (`%LOCALAPPDATA%\ClipKeeper` if you used `install.ps1`): `settings.txt` (edits apply within a second or two) and `clipkeeper.log` (look here first if something is wrong). Writing a number of seconds to `save.now` there saves a clip of that length.
+Next to the app (`%LOCALAPPDATA%\ClipKeeper`): `settings.txt` (edits apply within a second or two) and `clipkeeper.log` (look here first if something is wrong). Writing a number of seconds to `save.now` there saves a clip of that length.
 
 The rolling buffer sits in a `buffer` folder inside the clips folder, unless you choose another place for it in the overlay. After a move, footage in the old folder still counts for saves until it is too old, and then the old folder is removed.
 
 ## Uninstall
 
-```
-Stop-ScheduledTask ClipKeeper; Unregister-ScheduledTask ClipKeeper
-```
+In Windows Settings, go to Apps > Installed apps, and uninstall ClipKeeper. Your clips are kept.
 
-Then delete `%LOCALAPPDATA%\ClipKeeper`, the `buffer` folder, and the ClipKeeper Start menu entry.
+## Build it yourself
+
+`install.ps1`, run from an administrator PowerShell, builds the app with the C# compiler that ships with Windows, installs it to `%LOCALAPPDATA%\ClipKeeper` and starts it. It needs ffmpeg 8.1 or newer (`winget install BtbN.FFmpeg.GPL.8.1`). `setup.iss` makes the installer with [Inno Setup](https://jrsoftware.org/isinfo.php) 7.
+
+## ffmpeg
+
+The installer includes an unmodified [ffmpeg](https://ffmpeg.org) built by [BtbN](https://github.com/BtbN/FFmpeg-Builds), under the GNU GPL version 3. Its source code is [here](https://github.com/nicholasmayerrupert/ClipKeeper/releases/tag/ffmpeg-8.1.2). ClipKeeper runs it as a separate program.

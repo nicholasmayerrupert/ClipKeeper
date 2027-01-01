@@ -1,7 +1,7 @@
 // ClipKeeper: an always-on replay buffer. One ffmpeg per screen records it and the sound into
 // 2-second pieces; this app keeps them alive (forever), deletes old pieces, and joins the last
 // few minutes into an mp4 per screen on Alt+F10. It never opens, hooks or injects into a game.
-// install.ps1 builds it with the C# compiler that ships with Windows (C# 5).
+// install.ps1 builds it with the C# compiler that ships with Windows (C# 5); setup.iss makes the installer.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -113,7 +113,9 @@ static class Cfg {
   public static double Size { get { return Screens.Recorded().Sum(m => Rate(m.Video) + 0.55) * 125000 * Seconds; } }
   public static bool RamOn { get { return Ram == 1 && Size <= Memory.Limit; } }
   static int In(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
+  public static bool Fresh;      // no settings yet: the first start
   public static void Load() {
+    Fresh = !File.Exists(F);
     int mbps = 0; bool quality = false;
     if (File.Exists(F)) foreach (var l in File.ReadAllLines(F)) {
       int i = l.IndexOf('='); if (i < 1 || l.StartsWith("#")) continue;
@@ -831,8 +833,8 @@ static class Saver {
 // Starting with Windows: a scheduled task that runs us at sign-in with administrator rights, and
 // again within a minute if we ever stop. Turning it off disables the task.
 static class Startup {
-  static readonly string Exe = Application.ExecutablePath;
-  static int Schtasks(string args, bool admin, out string text) {
+  static readonly string Exe = Application.ExecutablePath; public static string User = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+  public static int Schtasks(string args, bool admin, out string text) {
     var psi = new ProcessStartInfo("schtasks.exe", args) { UseShellExecute = admin, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, RedirectStandardOutput = !admin, RedirectStandardError = !admin };
     if (admin) psi.Verb = "runas";      // asks for permission only if we don't have it already
     using (var p = Process.Start(psi)) {
@@ -850,7 +852,7 @@ static class Startup {
   public static void Set(bool on) {
     string t; bool e;
     if (Ours(out e) || !on) { if (Schtasks("/change /tn ClipKeeper " + (on ? "/enable" : "/disable"), true, out t) != 0) throw new Exception("Windows refused to change the startup task"); return; }
-    string me = Xml(System.Security.Principal.WindowsIdentity.GetCurrent().Name), again = "<Repetition><Interval>PT1M</Interval></Repetition>", f = Path.Combine(Path.GetTempPath(), "clipkeeper-task.xml");
+    string me = Xml(User), again = "<Repetition><Interval>PT1M</Interval></Repetition>", f = Path.Combine(Path.GetTempPath(), "clipkeeper-task.xml");
     File.WriteAllText(f, "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
       "<RegistrationInfo><Description>Always-on replay buffer (ffmpeg).</Description></RegistrationInfo>" +
       "<Triggers><TimeTrigger>" + again + "<StartBoundary>" + DateTime.Now.AddMinutes(1).ToString("s", CultureInfo.InvariantCulture) + "</StartBoundary></TimeTrigger><LogonTrigger>" + again + "<UserId>" + me + "</UserId></LogonTrigger></Triggers>" +
@@ -861,10 +863,61 @@ static class Startup {
   }
 }
 
+// The parts of installing and uninstalling that only the app knows how to do. setup.iss calls these.
+static class Setup {
+  const string Lock = @"Local\ClipKeeper"; static readonly string Quit = Path.Combine(Cfg.Dir, "quit.now"), Exe = Application.ExecutablePath;
+  // The one running copy holds this. Without administrator rights we may not be allowed to touch it, but then it exists.
+  public static Mutex Claim(out bool first) { try { return new Mutex(true, Lock, out first); } catch (UnauthorizedAccessException) { first = false; return null; } }
+  static bool Running { get { try { Mutex.OpenExisting(Lock).Dispose(); return true; } catch (WaitHandleCannotBeOpenedException) { return false; } catch (UnauthorizedAccessException) { return true; } } }
+  // Asks the running copy to finish its last piece and leave.
+  static bool Stop(int seconds) {
+    try { if (!Running) return true; File.WriteAllText(Quit, ""); for (int i = 0; i < seconds * 10 && Running; i++) Thread.Sleep(100); return !Running; } finally { try { File.Delete(Quit); } catch { } }
+  }
+  public static bool Asked() { if (!File.Exists(Quit)) return false; try { File.Delete(Quit); } catch { } return true; }
+  static void Kill(int parent) {      // versions before 1.5.1 don't leave when asked
+    int me = Process.GetCurrentProcess().Id;
+    foreach (var p in Process.GetProcesses()) try {
+      if (p.Id == me || p.Id == parent || !p.ProcessName.StartsWith("ClipKeeper", StringComparison.OrdinalIgnoreCase)) continue;
+      if (string.Equals(Path.GetDirectoryName(p.MainModule.FileName), Cfg.Dir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) { Log.Say("setup: stopping an older version"); p.Kill(); p.WaitForExit(5000); }
+    } catch (Exception ex) { Log.Say("setup: " + ex.Message); }
+  }
+  // Runs us again with administrator rights; Windows asks for permission. False if that was refused.
+  static bool Admin(string what) {
+    try { using (var p = Process.Start(new ProcessStartInfo(Exe, what + " " + Process.GetCurrentProcess().Id + " \"" + Startup.User + "\"") { UseShellExecute = true, Verb = "runas" })) { p.WaitForExit(); return p.ExitCode == 0; } }
+    catch (Exception ex) { Log.Say("setup: " + ex.Message); return false; }
+  }
+  public static int Run(string[] a) {
+    bool direct = a.Contains("--direct"); string t;      // direct: without administrator rights, so without starting at sign-in
+    if (a[0] == "--setup") {
+      bool ok = !direct && Admin("--setup-admin"); if (direct) Stop(10);
+      for (int i = 0; ok && i < 100 && !Running; i++) Thread.Sleep(100);
+      if (!Running) Process.Start(new ProcessStartInfo(Exe, "--auto") { UseShellExecute = false, WorkingDirectory = Cfg.Dir });
+      foreach (var f in Directory.GetFiles(Cfg.Dir, "*.old")) try { File.Delete(f); } catch { }
+      Log.Say("setup: installed version " + Updater.Version + (ok ? "" : ", without starting at sign-in")); return 0;
+    }
+    if (a[0] == "--remove") {      // settings are needed to know where the buffer is
+      if (!(direct ? Stop(20) : Admin("--remove-admin"))) return 1;
+      Cfg.Load(); foreach (var d in Cfg.Buffers.Concat(new[] { Cfg.Buffer }).Distinct(StringComparer.OrdinalIgnoreCase).Where(Directory.Exists)) try {
+        foreach (var f in Saver.In(d)) f.Delete(); if (!Directory.EnumerateFileSystemEntries(d).Any()) Directory.Delete(d);      // clips that were not finished yet stay
+      } catch (Exception ex) { Log.Say("setup: " + ex.Message); }
+      return 0;
+    }
+    int parent = int.Parse(a[1]); Startup.User = a[2];
+    if (a[0] == "--setup-admin") {
+      Stop(5); Kill(parent); if (!Startup.On) Startup.Set(true); Startup.Schtasks("/run /tn ClipKeeper ", true, out t); return 0;
+    }
+    Startup.Schtasks("/delete /tn ClipKeeper /f", true, out t); Stop(20); Kill(parent); return Running ? 1 : 0;      // --remove-admin
+  }
+  // Windows lists the installed version, which our own updates change.
+  public static void ShowVersion() {
+    try { using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6E0B7C52-3B1F-4F0E-9C55-5A3D0C1E8B47}_is1", true)) if (k != null && (string)k.GetValue("DisplayVersion") != Updater.Version) k.SetValue("DisplayVersion", Updater.Version); } catch { }
+  }
+}
+
 // Looks for a new version on GitHub once a day, and installs it when asked to. The old version keeps
 // watch from ClipKeeper.previous.exe and puts itself back if the new one doesn't get going.
 static class Updater {
-  public const string Version = "1.5.0";
+  public const string Version = "1.5.1";
   const string Api = "https://api.github.com/repos/nicholasmayerrupert/ClipKeeper/releases/latest", Files = "https://github.com/nicholasmayerrupert/ClipKeeper/releases/";
   static readonly string Exe = Application.ExecutablePath, New = Path.Combine(Cfg.Dir, "ClipKeeper.new.exe"), Old = Path.Combine(Cfg.Dir, "ClipKeeper.previous.exe"),
     Pending = Path.Combine(Cfg.Dir, "update.pending"), Failed = Path.Combine(Cfg.Dir, "update.failed");      // Pending is there until the new version has shown that it works
@@ -1278,13 +1331,17 @@ static class Program {
     }
     if (a.Length == 2 && a[0] == "--startup") { try { Startup.Set(a[1] == "on"); } catch (Exception ex) { Log.Say("startup: " + ex.Message); Environment.Exit(1); } return; }   // used by install.ps1
     if (a.Length == 4 && a[0] == "--watch") { Updater.Watch(int.Parse(a[1]), a[2], a[3]); return; }      // finishing an update
-    bool first; var mutex = new Mutex(true, @"Local\ClipKeeper", out first); if (!first) { if (!a.Contains("--auto")) File.WriteAllText(Path.Combine(Cfg.Dir, "open.now"), ""); return; }   // already running: show its settings
+    if (a.Length > 0 && (a[0].StartsWith("--setup") || a[0].StartsWith("--remove"))) { try { Environment.Exit(Setup.Run(a)); } catch (Exception ex) { Log.Say("setup: " + ex); Environment.Exit(1); } }
+    bool first; var mutex = Setup.Claim(out first); if (!first) { if (!a.Contains("--auto")) File.WriteAllText(Path.Combine(Cfg.Dir, "open.now"), ""); return; }   // already running: show its settings
     Native.SetProcessDPIAware();
     AppDomain.CurrentDomain.UnhandledException += (s, e) => { Log.Say("CRASH: " + e.ExceptionObject); Environment.Exit(1); };   // the scheduled task starts us again
     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
-    if (Cfg.Ffmpeg == null) { Log.Say("ffmpeg.exe not found"); if (!a.Contains("--auto")) MessageBox.Show("ClipKeeper needs ffmpeg 8.1 or newer. Install it by running this in a terminal, then start ClipKeeper again:\n\nwinget install BtbN.FFmpeg.GPL.8.1", "ClipKeeper"); return; }
-    Cfg.Load(); Log.Say("ClipKeeper " + Updater.Version + " started"); new Thread(Encoders.Try) { IsBackground = true }.Start();
+    if (Cfg.Ffmpeg == null) { Log.Say("ffmpeg.exe not found"); if (!a.Contains("--auto")) MessageBox.Show("ClipKeeper needs ffmpeg 8.1 or newer. ClipKeeper-Setup.exe has it built in. Get it from github.com/nicholasmayerrupert/ClipKeeper", "ClipKeeper"); return; }
+    Cfg.Load(); Log.Say("ClipKeeper " + Updater.Version + " started"); Setup.Asked(); Setup.ShowVersion();
     var rec = new Recorder();
+    new Thread(() => {
+      Encoders.Try(); if (Cfg.Fresh && !Encoders.Has(Cfg.Encoder)) { Log.Say("no NVIDIA encoder, using the processor"); Cfg.Encoder = "x264"; Cfg.Save(); rec.Reload = true; }
+    }) { IsBackground = true }.Start();
     Action<int> overlayKey = null; int overlayVk = Cfg.OverlayKey;
     var keys = new Thread(() => {
       bool was = false, wasOverlay = true; int n = 0; string ask = Path.Combine(Cfg.Dir, "save.now");
@@ -1319,6 +1376,7 @@ static class Program {
     string openAsk = Path.Combine(Cfg.Dir, "open.now"); var hb = new Heartbeat { Hotkey = win.Toggle }; hb.Listen(overlayVk); var beats = new List<Heartbeat> { hb }; overlayKey = at => ui.Post(_ => hb.Press(true, at), null); var t = new System.Windows.Forms.Timer { Interval = 250 };
     string told = null; var toldAt = new Dictionary<string, long>();
     t.Tick += (s, e) => {
+      if (Setup.Asked()) { Log.Say("asked to leave by setup"); new Thread(() => { for (int i = 0; i < 100 && Saver.Waiting > 0; i++) Thread.Sleep(100); Updater.Quit(); }).Start(); }
       if (File.Exists(openAsk)) { try { File.Delete(openAsk); } catch { } open(); }
       var cams = rec.Cams; while (beats.Count < cams.Length) beats.Add(new Heartbeat());
       for (int i = 0; i < beats.Count; i++) { bool on = i < cams.Length && !rec.Paused; beats[i].Beat(on && (cams[i].Stalled || !Screens.Fullscreen(cams[i].Mon.Box)), on ? cams[i].Mon.Box : Rectangle.Empty); }
