@@ -10,10 +10,14 @@ using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+
+[assembly: System.Reflection.AssemblyVersion(Updater.Version)]
 
 static class Native {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
@@ -79,7 +83,7 @@ static class Cfg {
   public const int Full = 10000;      // more than any screen has
   public static void SetHeight(string id, int h) { var n = new Dictionary<string, int>(heights); n[id] = h; heights = n; }     // a new copy, because other threads read it
   static string Heights { get { return string.Join("|", heights.Select(x => x.Key + "=" + x.Value).ToArray()); } }
-  public static int Seconds = 1200, Ram = 0, Quality = 100, Fps = 60, Height = 0, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, Dot = 1, PcVolume = 100, MicVolume = 100;
+  public static int Seconds = 1200, Ram = 0, Updates = 1, Quality = 100, Fps = 60, Height = 0, PttKey = 0xC0, SaveKey = 0x79, OverlayKey = 0x5A, Dot = 1, PcVolume = 100, MicVolume = 100;
   static string F { get { return Path.Combine(Dir, "settings.txt"); } }
   static DateTime seen;
   static string ffmpeg;
@@ -123,7 +127,7 @@ static class Cfg {
       else if (k == "usedbuffers") { lock (bl) if (buffers.Length == 0) buffers = v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries); }
       else if (k == "mic" && (v == "ptt" || v == "on" || v == "off")) Mic = v; else if (k == "micdevice") MicDevice = v; else if (k == "pcdevice") PcDevice = v;
       else if (int.TryParse(v, out n)) {
-        if (k == "seconds") Seconds = In(n, MinLength, MaxLength); else if (k == "minutes") Seconds = In(n, 1, 120) * 60; else if (k == "ram") Ram = n == 0 ? 0 : 1; else if (k == "quality") { Quality = In(n, 25, 300); quality = true; } else if (k == "mbps") mbps = In(n, 2, 200); else if (k == "fps") Fps = n <= 30 ? 30 : 60;
+        if (k == "seconds") Seconds = In(n, MinLength, MaxLength); else if (k == "minutes") Seconds = In(n, 1, 120) * 60; else if (k == "ram") Ram = n == 0 ? 0 : 1; else if (k == "updates") Updates = n == 0 ? 0 : 1; else if (k == "quality") { Quality = In(n, 25, 300); quality = true; } else if (k == "mbps") mbps = In(n, 2, 200); else if (k == "fps") Fps = n <= 30 ? 30 : 60;
         else if (k == "height") Height = n <= 0 ? 0 : In(n, 240, Full);
         else if (k == "pttkey") PttKey = In(n, 1, 254); else if (k == "savekey") SaveKey = In(n, 1, 254); else if (k == "dot") Dot = In(n, 0, 2); else if (k == "overlaykey") OverlayKey = In(n, 1, 254);
         else if (k == "pcvolume") PcVolume = In(n, 0, 400); else if (k == "micvolume") MicVolume = In(n, 0, 400); }
@@ -137,10 +141,10 @@ static class Cfg {
   public static void Save() {
     lock (bl) try {
       File.WriteAllText(F, string.Format("# ClipKeeper settings; edits apply within a second or two. mic = ptt, on or off. encoder = h264, hevc, av1 (all NVIDIA) or x264 (software). dot = 1 (dot and messages), 0 (messages only) or 2 (nothing on screen). Volumes are percent.\r\n" +
-        "# buffer is empty to keep it inside the clips folder. usedbuffers is kept by the app. screens holds the short side in pixels each screen is recorded at, 0 = off; height is for screens not listed, 0 = full size. quality is percent. ram = 1 keeps the buffer in memory. seconds = clip length.\r\n" +
+        "# buffer is empty to keep it inside the clips folder. usedbuffers is kept by the app. screens holds the short side in pixels each screen is recorded at, 0 = off; height is for screens not listed, 0 = full size. quality is percent. ram = 1 keeps the buffer in memory. updates = 0 stops the daily look for a new version. seconds = clip length.\r\n" +
         "# Keys are Windows key codes (121 = F10, 192 = `); saving is Alt + savekey. The overlay is Alt + overlaykey (read at start). micdevice and pcdevice are empty for the Windows default.\r\n" +
-        "clips={0}\r\nbuffer={12}\r\nram={18}\r\nseconds={1}\r\nquality={2}\r\nfps={3}\r\nscreens={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\nencoder={16}\r\nusedbuffers={17}\r\n",
-        Clips, Seconds, Quality, Fps, Heights, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, BufferDir, OverlayKey, Dot, PcDevice, Encoder, string.Join("|", buffers), Ram));
+        "clips={0}\r\nbuffer={12}\r\nram={18}\r\nseconds={1}\r\nquality={2}\r\nfps={3}\r\nscreens={4}\r\nheight={5}\r\nmic={6}\r\nmicdevice={7}\r\npcvolume={8}\r\nmicvolume={9}\r\npttkey={10}\r\nsavekey={11}\r\noverlaykey={13}\r\ndot={14}\r\npcdevice={15}\r\nencoder={16}\r\nusedbuffers={17}\r\nupdates={19}\r\n",
+        Clips, Seconds, Quality, Fps, Heights, Height, Mic, MicDevice, PcVolume, MicVolume, PttKey, SaveKey, BufferDir, OverlayKey, Dot, PcDevice, Encoder, string.Join("|", buffers), Ram, Updates));
       seen = File.GetLastWriteTimeUtc(F);
     } catch (Exception ex) { Log.Say("settings not saved: " + ex.Message); }
   }
@@ -857,6 +861,89 @@ static class Startup {
   }
 }
 
+// Looks for a new version on GitHub once a day, and installs it when asked to. The old version keeps
+// watch from ClipKeeper.previous.exe and puts itself back if the new one doesn't get going.
+static class Updater {
+  public const string Version = "1.5.0";
+  const string Api = "https://api.github.com/repos/nicholasmayerrupert/ClipKeeper/releases/latest", Files = "https://github.com/nicholasmayerrupert/ClipKeeper/releases/";
+  static readonly string Exe = Application.ExecutablePath, New = Path.Combine(Cfg.Dir, "ClipKeeper.new.exe"), Old = Path.Combine(Cfg.Dir, "ClipKeeper.previous.exe"),
+    Pending = Path.Combine(Cfg.Dir, "update.pending"), Failed = Path.Combine(Cfg.Dir, "update.failed");      // Pending is there until the new version has shown that it works
+  public static volatile string Text = "Version " + Version, Found; static volatile string url, hash; static volatile bool busy, broken; static readonly object l = new object();
+  public static Action Quit = () => { };
+
+  public static void Start() {
+    ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;      // TLS 1.2
+    new Thread(() => { Thread.Sleep(20000); while (true) { bool ok = Cfg.Updates == 0 || Found != null || Check(); Thread.Sleep(ok ? 86400000 : 3600000); } }) { IsBackground = true }.Start();
+  }
+  static WebClient Web() { var w = new WebClient(); w.Headers["User-Agent"] = "ClipKeeper"; return w; }
+  static bool Check() {
+    lock (l) try {
+      string t; using (var w = Web()) t = w.DownloadString(Api);
+      var v = Regex.Match(t, "\"tag_name\":\\s*\"v?(\\d+\\.\\d+\\.\\d+)\""); if (!v.Success) throw new Exception("no version in the answer");
+      if (new Version(v.Groups[1].Value) <= new Version(Version)) { Text = "Version " + Version + ", up to date"; return true; }
+      if (File.Exists(Failed) && File.ReadAllText(Failed).Trim() == v.Groups[1].Value) { Text = "Version " + Version + ". " + v.Groups[1].Value + " didn't work on this PC"; return true; }
+      var f = Regex.Match(t, "\"name\":\\s*\"ClipKeeper\\.exe\".*?\"digest\":\\s*\"sha256:([0-9a-f]{64})\".*?\"browser_download_url\":\\s*\"([^\"]+)\"", RegexOptions.Singleline);
+      if (!f.Success || !f.Groups[2].Value.StartsWith(Files)) throw new Exception("no ClipKeeper.exe in version " + v.Groups[1].Value);
+      hash = f.Groups[1].Value; url = f.Groups[2].Value; Found = v.Groups[1].Value; Text = "Update available: " + Found + ". Click to install"; Log.Say("update available: " + Found); return true;
+    } catch (Exception ex) { Log.Say("looking for updates: " + ex.Message); Text = "Version " + Version + ", couldn't check for updates"; return false; }
+  }
+  public static void Click(IWin32Window w) {
+    if (busy) return;
+    if (broken) { Process.Start("explorer.exe", Files + "latest"); return; }
+    if (Found != null && Cfg.RamOn && MessageBox.Show(w, "The buffer is in memory, so updating loses the last " + SettingsForm.Time(Cfg.Seconds) + ". Update now?", "ClipKeeper", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+    busy = true; if (Found == null) Text = "Checking for updates...";
+    new Thread(() => { if (Found == null) { Check(); busy = false; } else Install(); }) { IsBackground = true }.Start();
+  }
+  static void Install() {
+    bool moved = false;
+    try {
+      Text = "Downloading " + Found + "..."; using (var w = Web()) w.DownloadFile(url, New);
+      using (var sha = System.Security.Cryptography.SHA256.Create()) using (var f = File.OpenRead(New)) if (BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "").ToLowerInvariant() != hash) throw new Exception("the download is damaged");
+      if (System.Reflection.AssemblyName.GetAssemblyName(New).Version.ToString(3) != Found) throw new Exception("the download is not version " + Found);
+      if (Saver.Waiting > 0) Text = "Updating when the clip is saved..."; while (Saver.Waiting > 0) Thread.Sleep(200);
+      Text = "Updating..."; File.Delete(Old); File.Move(Exe, Old); moved = true; File.Move(New, Exe);      // a running program can't be overwritten, but it can be renamed
+      File.WriteAllText(Pending, Recording() ? "recording" : "not recording"); Log.Say("updating from " + Version + " to " + Found);
+      Process.Start(new ProcessStartInfo(Old, "--watch " + Process.GetCurrentProcess().Id + " " + Found + " \"" + Exe + "\"") { UseShellExecute = false, WorkingDirectory = Cfg.Dir });
+      Quit();
+    } catch (Exception ex) {
+      Log.Say("update failed: " + ex.Message); broken = true; busy = false; Text = "Update failed. Click to download it yourself";
+      try { File.Delete(Pending); if (moved) { File.Delete(Exe); File.Move(Old, Exe); } File.Delete(New); } catch (Exception e2) { Log.Say("undoing the update: " + e2.Message); }
+    }
+  }
+  public static Func<bool> Recording = () => false;
+  // The new version calls this all the time; once it records (or has a good reason not to), the update is done.
+  static readonly Stopwatch age = Stopwatch.StartNew(); static bool done;
+  public static void Working(bool recording) {
+    if (done) return; if (!File.Exists(Pending)) { done = true; return; }
+    if (recording || Away.Now || (age.Elapsed.TotalSeconds > 10 && File.ReadAllText(Pending) == "not recording")) { File.Delete(Pending); done = true; Log.Say("update to " + Version + " finished"); }
+  }
+
+  static Process[] Running(string exe) {
+    return Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exe)).Where(p => { try { return string.Equals(p.MainModule.FileName, exe, StringComparison.OrdinalIgnoreCase); } catch { return false; } }).ToArray();
+  }
+  static void Run(string exe) { Process.Start(new ProcessStartInfo(exe, "--auto") { UseShellExecute = false, WorkingDirectory = Cfg.Dir }); }
+  // Runs in the old version: start the new one, and go back if it stops or isn't working within 90 seconds.
+  public static void Watch(int pid, string version, string exe) {
+    try { using (var p = Process.GetProcessById(pid)) if (!p.WaitForExit(30000)) { p.Kill(); p.WaitForExit(5000); } } catch { }
+    string why = null;
+    try {
+      Run(exe); var sw = Stopwatch.StartNew(); var gone = Stopwatch.StartNew();
+      while (File.Exists(Pending) && why == null) {
+        Thread.Sleep(250); if (Running(exe).Length > 0) gone.Restart();
+        if (gone.Elapsed.TotalSeconds > 5) why = "it stopped"; else if (sw.Elapsed.TotalSeconds > 90) why = "it didn't start recording";
+      }
+    } catch (Exception ex) { why = ex.Message; }
+    if (why == null) return;
+    Log.Say("version " + version + " doesn't work here (" + why + "); going back to " + Version);
+    for (int i = 0; i < 40; i++) try {
+      foreach (var p in Running(exe)) { p.Kill(); p.WaitForExit(5000); }
+      if (File.Exists(Old)) { File.Delete(exe); File.Move(Old, exe); }
+      File.WriteAllText(Failed, version); File.Delete(Pending); break;
+    } catch (Exception ex) { if (i == 39) Log.Say("going back failed: " + ex.Message); Thread.Sleep(500); }
+    Run(exe);
+  }
+}
+
 // ffmpeg only receives a frame when something on screen changes. On a still desktop this
 // 1-pixel window blinks 4x a second so frames keep coming. There is one per recorded screen, hidden while a
 // game is fullscreen there.
@@ -1002,9 +1089,15 @@ class SettingsForm : Form {
         }
       }
       left = was; below = keep; int by = (all.Length - rows) * 40; rows = all.Length;
-      if (below != null && by != 0) { foreach (var c in below) c.Top += S(by); leftEnd += by; ClientSize = new Size(ClientSize.Width, S(Math.Max(leftEnd, rightEnd))); }
+      if (below != null && by != 0) { foreach (var c in below) c.Top += S(by); leftEnd += by; ClientSize = new Size(ClientSize.Width, S(Math.Max(leftEnd, rightEnd) + Foot)); }
     }
     lightScreens();
+  }
+  // The bottom line: the version, or the update that is waiting.
+  const int Foot = 44; readonly Button update;
+  void ShowUpdate() {
+    if (update.Text == Updater.Text) return; bool ready = Updater.Found != null;
+    update.Text = Updater.Text; update.ForeColor = ready ? Color.White : Dim; update.BackColor = ready ? Accent : Bg; update.FlatAppearance.MouseOverBackColor = ready ? Accent : Panel_;
   }
   // Slider stops: 5 s apart up to 2 min, 15 s to 10 min, 30 s to 30 min, 1 min to 1 h, 5 min to 2 h. Anything else can be typed.
   static readonly int[] Lengths = Stops().ToArray();
@@ -1081,7 +1174,8 @@ class SettingsForm : Form {
     Choice("Record mic", new[] { "While held", "Always", "Never" }, () => Array.IndexOf(modes, Cfg.Mic), i => Cfg.Mic = modes[i]);
     pttRow = Text_("Hold key", 24, y, 120, Dim); ptt = Add(Flat(""), 150, y, 175, 30); ptt.Click += (s, e) => Wait(ptt); y += 46;
 
-    rightEnd = y; ClientSize = new Size(S(1060), S(Math.Max(leftEnd, rightEnd))); Show_();
+    rightEnd = y; below = null; left = 0; int end = Math.Max(leftEnd, rightEnd); ClientSize = new Size(S(1060), S(end + Foot));
+    update = Add(Flat(""), 24, end, 340, 30); update.TextAlign = ContentAlignment.MiddleLeft; update.Anchor = AnchorStyles.Left | AnchorStyles.Bottom; update.Click += (s, e) => Updater.Click(this); ShowUpdate(); Show_();
     tick.Tick += (s, e) => Tick(); tick.Start(); Disposed += (s, e) => tick.Dispose();
     Native.HideFromCapture(Handle);
     try { int round = 2; DwmSetWindowAttribute(Handle, 33, ref round, 4); } catch { }
@@ -1163,6 +1257,7 @@ class SettingsForm : Form {
     }
     if (applyAt != 0 && Clock.Now100() > applyAt) Apply();
     if (!Visible || rec == null) return;
+    ShowUpdate();
     pcLevel = Fall(pcLevel, rec.speakers, Cfg.PcVolume); pc.Level = pcLevel; pc.Invalidate();
     micLevel = Cfg.Mic == "off" ? 0 : Fall(micLevel, rec.mic, Cfg.MicVolume); mic.Level = micLevel; mic.Invalidate();
     if (++slow % 10 == 0) status.Text = Saver.Waiting > 0 ? "Saving clip " + Math.Max(0, Saver.Percent) + "%" : rec.Paused ? "Paused" : rec.Recording ? "\u25CF Recording" + (rec.Trouble != null ? ". " + rec.Trouble : "") : "Restarting...";
@@ -1182,12 +1277,13 @@ static class Program {
       Cfg.Dot = 1; Saver.Percent = 42; var o = new Pill(); foreach (int n in new[] { 0, 2 }) { Saver.Waiting = n; o.Status(true, false, null); using (var b = new Bitmap(o.Width, o.Height)) { o.DrawToBitmap(b, new Rectangle(0, 0, o.Width, o.Height)); b.Save(a[1] + ".pill" + n + ".png"); } } return;
     }
     if (a.Length == 2 && a[0] == "--startup") { try { Startup.Set(a[1] == "on"); } catch (Exception ex) { Log.Say("startup: " + ex.Message); Environment.Exit(1); } return; }   // used by install.ps1
+    if (a.Length == 4 && a[0] == "--watch") { Updater.Watch(int.Parse(a[1]), a[2], a[3]); return; }      // finishing an update
     bool first; var mutex = new Mutex(true, @"Local\ClipKeeper", out first); if (!first) { if (!a.Contains("--auto")) File.WriteAllText(Path.Combine(Cfg.Dir, "open.now"), ""); return; }   // already running: show its settings
     Native.SetProcessDPIAware();
     AppDomain.CurrentDomain.UnhandledException += (s, e) => { Log.Say("CRASH: " + e.ExceptionObject); Environment.Exit(1); };   // the scheduled task starts us again
     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
     if (Cfg.Ffmpeg == null) { Log.Say("ffmpeg.exe not found"); if (!a.Contains("--auto")) MessageBox.Show("ClipKeeper needs ffmpeg 8.1 or newer. Install it by running this in a terminal, then start ClipKeeper again:\n\nwinget install BtbN.FFmpeg.GPL.8.1", "ClipKeeper"); return; }
-    Cfg.Load(); Log.Say("ClipKeeper started"); new Thread(Encoders.Try) { IsBackground = true }.Start();
+    Cfg.Load(); Log.Say("ClipKeeper " + Updater.Version + " started"); new Thread(Encoders.Try) { IsBackground = true }.Start();
     var rec = new Recorder();
     Action<int> overlayKey = null; int overlayVk = Cfg.OverlayKey;
     var keys = new Thread(() => {
@@ -1232,8 +1328,14 @@ static class Program {
       var ic = rec.Paused ? grey : rec.Recording && trouble == null ? green : yellow;
       string tip = "ClipKeeper: " + (rec.Paused ? "paused" : !rec.Recording ? "restarting" : trouble ?? "recording, Alt+" + SettingsForm.KeyName(Cfg.SaveKey) + " saves"); if (tip.Length > 63) tip = tip.Substring(0, 60) + "...";      // Windows allows no more
       if (tray.Icon != ic) tray.Icon = ic; if (tray.Text != tip) tray.Text = tip;
+      Updater.Working(rec.Recording);
       var down = rec.Down; pill.Status(rec.Recording, rec.Paused, down == null ? null : cams.Length > 1 ? "Not recording the " + down.Mon.Label + " screen, trying again" : "Not recording, trying again");
     };
-    Saver.Resume(); t.Start(); Application.Run(); GC.KeepAlive(mutex);
+    Updater.Recording = () => rec.Recording;
+    Updater.Quit = () => {      // finish the pieces being written, then leave
+      rec.Paused = true; for (int i = 0; i < 50 && rec.Cams.Any(c => c.Recording); i++) Thread.Sleep(100);
+      ui.Send(_ => tray.Visible = false, null); Environment.Exit(0);
+    };
+    Updater.Start(); Saver.Resume(); t.Start(); Application.Run(); GC.KeepAlive(mutex);
   }
 }

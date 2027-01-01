@@ -38,6 +38,7 @@ This builds the app with the C# compiler that ships with Windows, installs it to
 - Keeping the buffer in memory means nothing is written to disk until you save. It's lost if ClipKeeper or the PC stops. It may use up to half of the PC's memory; a longer buffer goes to disk instead.
 - "Start with PC" also starts ClipKeeper again within a minute if it ever stops. Off turns off both.
 - While Windows is locked or the display is off there is nothing to record, so ClipKeeper waits and carries on when you are back.
+- ClipKeeper looks for a new version on GitHub once a day (`updates=0` in `settings.txt` turns that off). If there is one, the bottom of the overlay says so; click it and ClipKeeper downloads it, checks it and restarts. If the new version doesn't start recording, the old one is put back. Nothing is installed without that click.
 - By default the microphone is recorded only while you hold `` ` ``.
 
 ## Files
