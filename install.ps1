@@ -18,6 +18,7 @@ Move-Item "$d\new.exe" "$d\ClipKeeper.exe" -Force
 
 # The app makes its own startup task.
 if ((Start-Process "$d\ClipKeeper.exe" '--startup on' -Wait -PassThru).ExitCode) { throw "could not create the startup task; see $d\clipkeeper.log" }
+Remove-Item "$d\session.txt" -ErrorAction SilentlyContinue   # it may say to stay closed
 Start-ScheduledTask ClipKeeper
 if ($off) { Start-Sleep 2; Disable-ScheduledTask ClipKeeper | Out-Null }
 

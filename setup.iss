@@ -51,6 +51,7 @@ Filename: "{app}\ClipKeeper.exe"; Parameters: "--setup {code:Direct}"; StatusMsg
 
 [UninstallDelete]
 Type: files; Name: "{app}\settings.txt"
+Type: files; Name: "{app}\session.txt"
 Type: files; Name: "{app}\clipkeeper.log*"
 Type: files; Name: "{app}\ClipKeeper.*.exe"
 Type: files; Name: "{app}\update.*"
